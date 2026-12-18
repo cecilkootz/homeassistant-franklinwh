@@ -9,6 +9,21 @@ CONF_GATEWAY_ID: Final = "gateway_id"
 # Default values
 DEFAULT_NAME: Final = "FranklinWH"
 DEFAULT_SCAN_INTERVAL: Final = 60  # seconds
+# Direct Connect is polled this often; the cloud keeps DEFAULT_SCAN_INTERVAL.
+LOCAL_SCAN_INTERVAL: Final = 10  # seconds
+
+# Options
+CONF_SCAN_INTERVAL: Final = "scan_interval"
+CONF_CONNECTION: Final = "connection"
+CONF_HOST: Final = "host"
+CONF_MODBUS: Final = "modbus"
+CONNECTION_CLOUD: Final = "cloud"
+CONNECTION_LOCAL: Final = "local"
+
+# Where the latest live readings came from
+SOURCE_CLOUD: Final = "cloud"
+SOURCE_DIRECT_CONNECT: Final = "direct_connect"
+SOURCE_MODBUS: Final = "modbus"
 
 # Device info
 MANUFACTURER: Final = "FranklinWH"

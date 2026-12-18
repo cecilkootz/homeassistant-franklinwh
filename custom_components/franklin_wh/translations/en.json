@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "FranklinWH Setup",
-        "description": "Connect your FranklinWH energy storage system to Home Assistant. Note: Local API is currently not functional - only cloud polling is available.",
+        "description": "Connect your FranklinWH energy storage system to Home Assistant. After setup, you can switch to local access on your network under Configure.",
         "data": {
           "username": "Email Address",
           "password": "Password",
@@ -39,14 +39,25 @@
     "step": {
       "init": {
         "title": "FranklinWH Options",
-        "description": "Configure polling interval for your FranklinWH integration. Local API options are disabled as they are not yet functional.",
+        "description": "Local access talks to the aGate on your network for live data and for mode, smart circuit and grid changes. Reserves, Storm Hedge, storms, savings and energy breakdowns still come from the cloud, which also takes over if the aGate stops answering. The aGate's local ports have no password: keep them off the internet.",
         "data": {
-          "scan_interval": "Update interval (seconds)"
+          "connection": "Connection",
+          "host": "aGate IP address",
+          "modbus": "Use SunSpec Modbus as a local backup",
+          "scan_interval": "Cloud update interval (seconds)"
         },
         "data_description": {
-          "scan_interval": "How often to poll for updates from the cloud (minimum 30 seconds, default 60 seconds)"
+          "host": "Required for local access. Give the aGate a fixed IP address in your router.",
+          "modbus": "Keeps power and battery readings local if Direct Connect stops answering. Needs Modbus enabled on the aGate (port 502).",
+          "scan_interval": "How often to poll the cloud (30-3600 seconds). With local access, live data updates every 10 seconds regardless."
         }
       }
+    },
+    "error": {
+      "host_required": "Enter the aGate's IP address to use local access.",
+      "local_cannot_connect": "Could not reach the aGate on port 9000 at that address.",
+      "local_wrong_gateway": "The aGate at that address is a different gateway from this entry.",
+      "modbus_cannot_connect": "The aGate did not answer Modbus on port 502. Turn off the Modbus backup or ask your installer to enable SunSpec Modbus."
     }
   },
   "selector": {
@@ -56,6 +67,12 @@
         "backup": "Backup",
         "time_of_use": "Time of Use",
         "clean_backup": "Clean Backup"
+      }
+    },
+    "connection": {
+      "options": {
+        "cloud": "Cloud only",
+        "local": "Local, with the cloud for the rest"
       }
     }
   },

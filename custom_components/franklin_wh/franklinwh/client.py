@@ -176,6 +176,7 @@ class Current:
     # The profile id the gateway is running, or an override code such as
     # STORM_HEDGE_MODE_ID. Some polls omit it.
     running_mode_id: int | None = None
+    apower_soc_by_sn: dict[str, float] | None = None
 
 
 @dataclass

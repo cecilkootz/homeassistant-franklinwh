@@ -28,7 +28,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_GATEWAY_ID, DOMAIN, MANUFACTURER, MODEL
+from .const import (
+    CONF_GATEWAY_ID,
+    DOMAIN,
+    MANUFACTURER,
+    MODEL,
+    SOURCE_CLOUD,
+    SOURCE_DIRECT_CONNECT,
+    SOURCE_MODBUS,
+)
 from .coordinator import FranklinWHCoordinator, FranklinWHData
 from .franklinwh.client import (
     ApowerInfo,
@@ -55,6 +63,12 @@ APOWER_STATUS_MAP = {
     0: "Normal",
 }
 
+
+SOURCE_LABELS = {
+    SOURCE_CLOUD: "Cloud",
+    SOURCE_DIRECT_CONNECT: "Direct Connect",
+    SOURCE_MODBUS: "Modbus",
+}
 
 RUNNING_MODE_LABELS = {**MODE_LABELS, MODE_STORM_HEDGE: "Storm Hedge"}
 
@@ -137,6 +151,14 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENUM,
         options=list(RUNNING_MODE_LABELS.values()),
         value_fn=_running_mode_label,
+    ),
+    FranklinWHSensorEntityDescription(
+        key="data_source",
+        name="Data Source",
+        device_class=SensorDeviceClass.ENUM,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        options=list(SOURCE_LABELS.values()),
+        value_fn=lambda data: SOURCE_LABELS.get(data.source),
     ),
     FranklinWHSensorEntityDescription(
         key="tou_send_status",

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -191,20 +190,11 @@ class GridSwitch(CoordinatorEntity[FranklinWHCoordinator], SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the grid connection on."""
-        try:
-            await self.coordinator.client.set_grid_status(GridStatus.NORMAL)
-        except Exception as err:
-            _LOGGER.error("Failed to turn on grid connection: %s", err)
-            raise
+        await self.coordinator.async_set_grid_status(GridStatus.NORMAL)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the grid connection off."""
-        try:
-            await self.coordinator.client.set_grid_status(GridStatus.OFF)
-        except Exception as err:
-            _LOGGER.error("Failed to turn off grid connection: %s", err)
-            raise
-        asyncio.create_task(self.coordinator.async_request_refresh())  # noqa: RUF006
+        await self.coordinator.async_set_grid_status(GridStatus.OFF)
 
     @property
     def icon(self) -> str:
