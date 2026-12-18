@@ -860,6 +860,29 @@ class Client(HttpClientFactory):
         if self._check_command(res, "updateTouModeV2") == 176:
             self.logger.warning("Mode change queued until the gateway reconnects")
 
+    async def set_reserve(self, work_mode: int, soc: int) -> None:
+        """Set a mode's backup reserve without switching to that mode."""
+        tou_data = await self.get_gateway_tou_list()
+        profile = self._select_profile(tou_data, work_mode)
+        if profile is None:
+            raise CommandRejectedException(f"Gateway has no profile for workMode {work_mode}")
+        if profile.get("editSocFlag") is False:
+            raise CommandRejectedException(
+                f"The reserve for workMode {work_mode} is not adjustable on this gateway"
+            )
+        min_soc = self._to_int(profile.get("minSoc"))
+        max_soc = self._to_int(profile.get("maxSoc"))
+        if (min_soc is not None and soc < min_soc) or (max_soc is not None and soc > max_soc):
+            raise ValueError(f"Reserve must be between {min_soc}% and {max_soc}%")
+
+        params = {
+            "workMode": work_mode,
+            "electricityType": self._to_int(profile.get("electricityType")) or 1,
+            "soc": soc,
+        }
+        url = self.url_base + "hes-gateway/terminal/tou/updateSocV2"
+        self._check_command(await self._post(url, None, params), "updateSocV2")
+
     async def get_running_mode_id(self) -> int | None:
         """Return the profile id or override code the gateway reports it is running."""
         return self._to_int((await self._status()).get("mode"))

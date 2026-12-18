@@ -83,11 +83,8 @@ MODE_STRING_TO_KEY = {
 
 # Backup mode's reserve is fixed by the system; only these modes accept a new
 # reserve value.
-RESERVE_ADJUSTABLE_MODES = {
-    "self_use": Mode.self_consumption,
-    "self_consumption": Mode.self_consumption,
-    "time_of_use": Mode.time_of_use,
-}
+RESERVE_ADJUSTABLE_MODES = {"self_use", "self_consumption", "time_of_use"}
+RESERVE_WORK_MODES = {MODE_TIME_OF_USE: 1, MODE_SELF_CONSUMPTION: 2}
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -600,92 +597,60 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
 
         self.async_set_updated_data(self.data.replace(mode_status=mode_status))
 
-    def _set_updated_mode_reserve(self, mode: str, reserve_percent: int) -> None:
-        """Update the cached reserve value for a mode."""
-        if not self.data:
-            return
-
-        mode_key = MODE_STRING_TO_KEY.get(mode)
-        if mode_key is None:
-            return
-
-        existing = self.data.mode_status or ModeStatus(
-            mode_key=None,
-            mode_name=None,
-            current_mode_id=None,
-            time_of_use_reserve=None,
-            self_consumption_reserve=None,
-            emergency_backup_reserve=None,
-        )
-        if mode_key == MODE_TIME_OF_USE:
-            existing = dataclasses.replace(existing, time_of_use_reserve=reserve_percent)
-        elif mode_key == MODE_SELF_CONSUMPTION:
-            existing = dataclasses.replace(
-                existing, self_consumption_reserve=reserve_percent
+    async def _set_reserve(self, mode_key: str, reserve_percent: int) -> None:
+        """Set a mode's reserve and confirm the cloud stored it."""
+        await self.client.set_reserve(RESERVE_WORK_MODES[mode_key], reserve_percent)
+        for attempt in range(MODE_CONFIRM_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(MODE_CONFIRM_DELAY)
+            try:
+                status = await self.client.get_mode_status()
+            except TRANSIENT_ERRORS as err:
+                _LOGGER.debug("Could not read back reserve: %s", err)
+                continue
+            stored = (
+                status.time_of_use_reserve
+                if mode_key == MODE_TIME_OF_USE
+                else status.self_consumption_reserve
             )
-        self._set_updated_mode_status(existing)
+            if stored == reserve_percent:
+                self._set_updated_mode_status(status)
+                return
+        raise HomeAssistantError(
+            f"The cloud accepted a {reserve_percent}% reserve for "
+            f"{MODE_LABELS[mode_key]}, but still reports the old value."
+        )
 
     async def async_set_mode_reserve(self, mode: str, reserve_percent: int) -> None:
-        """Set reserve percentage for a specific mode."""
+        """Set reserve percentage for a specific mode without switching to it."""
         if mode in MODE_STRING_TO_KEY and mode not in RESERVE_ADJUSTABLE_MODES:
             raise ValueError(
                 f"Reserve cannot be changed for mode {mode}; only self-consumption "
                 "and time of use reserves are adjustable"
             )
-
         if mode not in RESERVE_ADJUSTABLE_MODES:
             raise ValueError(f"Invalid mode: {mode}")
-        self._ensure_not_storm_overridden()
 
-        mode_obj = RESERVE_ADJUSTABLE_MODES[mode](soc=reserve_percent)
-        await self.client.set_mode(mode_obj)
-        self._set_updated_mode_reserve(mode, reserve_percent)
+        await self._set_reserve(MODE_STRING_TO_KEY[mode], reserve_percent)
         await self.async_request_refresh()
-        _LOGGER.info(
-            "Successfully set reserve for mode %s to %d%%",
-            mode,
-            reserve_percent,
-        )
+        _LOGGER.info("Set reserve for mode %s to %d%%", mode, reserve_percent)
 
     async def async_set_battery_reserve(self, reserve_percent: int) -> None:
-        """Set the battery reserve percentage.
-
-        This attempts to preserve the current operation mode while updating
-        the battery reserve (SOC) percentage.
-        """
-        self._ensure_not_storm_overridden()
+        """Set the reserve of the currently selected mode."""
         try:
-            try:
-                current_mode = await self.client.get_mode()
-                _LOGGER.debug("Current mode retrieved: %s", current_mode)
-            except Exception as err:
-                raise RuntimeError(
-                    "Unable to fetch API mode and reserve before setting reserve"
-                ) from err
-
-            current_mode_key = current_mode[0]
-            if current_mode_key == MODE_EMERGENCY_BACKUP:
-                raise ValueError(
-                    "Reserve cannot be changed while the system is in backup mode"
-                )
-
-            mode_factory = {
-                MODE_TIME_OF_USE: Mode.time_of_use,
-                MODE_SELF_CONSUMPTION: Mode.self_consumption,
-            }.get(current_mode_key)
-            if mode_factory is None:
-                raise RuntimeError(
-                    f"Unable to determine API mode for reserve update: {current_mode_key}"
-                )
-
-            mode_obj = mode_factory(soc=reserve_percent)
-
-            # Async method in franklinwh 1.0.0+
-            await self.client.set_mode(mode_obj)
-
-            # Request immediate refresh
-            await self.async_request_refresh()
-            _LOGGER.info("Successfully set battery reserve to %d%%", reserve_percent)
+            current_mode_key, _ = await self.client.get_mode()
         except Exception as err:
-            _LOGGER.error("Failed to set battery reserve to %d%%: %s", reserve_percent, err)
-            raise
+            raise RuntimeError(
+                "Unable to fetch API mode and reserve before setting reserve"
+            ) from err
+
+        if current_mode_key == MODE_EMERGENCY_BACKUP:
+            raise ValueError("Reserve cannot be changed while the system is in backup mode")
+        if current_mode_key not in RESERVE_WORK_MODES:
+            raise RuntimeError(
+                f"Unable to determine API mode for reserve update: {current_mode_key}"
+            )
+
+        await self._set_reserve(current_mode_key, reserve_percent)
+        await self.async_request_refresh()
+        _LOGGER.info("Set battery reserve to %d%%", reserve_percent)

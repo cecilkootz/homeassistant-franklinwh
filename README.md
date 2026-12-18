@@ -141,7 +141,7 @@ After setup, all entities will be organized under a single **FranklinWH** device
 |--------|-------------|
 | **Storm Hedge Active** | On while Storm Hedge holds the battery in backup. Attributes list tracked storms (severity, start, end) |
 
-Mode and reserve changes are refused while Storm Hedge is active: the gateway ignores them until the storm passes. Turn off Storm Hedge to change modes sooner.
+Mode changes are refused while Storm Hedge is active: the gateway ignores them until the storm passes. Turn off Storm Hedge to change modes sooner. Reserve changes are still allowed and never switch modes.
 
 ### Switches
 

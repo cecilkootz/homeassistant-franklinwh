@@ -302,6 +302,40 @@ async def main() -> None:
     await fake.set_mode(client.Mode.self_consumption(soc=10))
     fake.response = {"code": 200}
 
+    fake.tou_data = {
+        "currendId": "2202",
+        "list": [
+            {"id": "4567", "workMode": 1, "electricityType": 3, "minSoc": 5, "maxSoc": 100},
+            {"id": "2202", "workMode": 2, "editSocFlag": False},
+        ],
+    }
+    await fake.set_reserve(1, 30)
+    url, body, params = fake.posts[-1]
+    assert url.endswith("tou/updateSocV2")
+    assert body is None
+    assert params == {"workMode": 1, "electricityType": 3, "soc": 30}
+    for args, error in (
+        ((1, 4), ValueError),
+        ((2, 30), client.CommandRejectedException),
+        ((3, 30), client.CommandRejectedException),
+    ):
+        posts = len(fake.posts)
+        try:
+            await fake.set_reserve(*args)
+        except error:
+            pass
+        else:
+            raise AssertionError(f"set_reserve{args} should raise {error.__name__}")
+        assert len(fake.posts) == posts
+    fake.response = {"code": 400, "message": "out of range"}
+    try:
+        await fake.set_reserve(1, 30)
+    except client.CommandRejectedException:
+        pass
+    else:
+        raise AssertionError("rejected reserve change must raise")
+    fake.response = {"code": 200}
+
     await fake.set_storm_hedge(False)
     url, body, params = fake.posts[-1]
     assert url.endswith("weather/switchStorm")
@@ -320,11 +354,6 @@ async def main() -> None:
             emergency_backup_reserve=97,
         ),
     )
-    coord._set_updated_mode_reserve("time_of_use", 46)
-    assert coord.data.mode_status.time_of_use_reserve == 46
-    assert coord.data.mode_status.self_consumption_reserve == 28
-    assert coord.data.mode_status.emergency_backup_reserve == 97
-
     class ReserveClient:
         def __init__(self) -> None:
             self.set_modes: list[Any] = []
@@ -440,18 +469,56 @@ async def main() -> None:
     assert coord.data.storm_hedge_active is True
     assert coord.data.running_mode_key == client.MODE_STORM_HEDGE
     coord.client = SwitchClient([client.STORM_HEDGE_MODE_ID])
-    for call in (
-        coord.async_set_operation_mode("time_of_use"),
-        coord.async_set_mode_reserve("time_of_use", 30),
-        coord.async_set_battery_reserve(30),
-    ):
-        try:
-            await call
-        except coordinator.HomeAssistantError:
-            pass
-        else:
-            raise AssertionError("mode writes must be refused during Storm Hedge")
+    try:
+        await coord.async_set_operation_mode("time_of_use")
+    except coordinator.HomeAssistantError:
+        pass
+    else:
+        raise AssertionError("mode changes must be refused during Storm Hedge")
     assert coord.client.set_modes == []
+
+    class ReserveOnlyClient:
+        def __init__(self, stored: list[int | None]) -> None:
+            self.stored = stored
+            self.reserves: list[tuple[int, int]] = []
+
+        async def get_mode_status(self) -> Any:
+            tou = self.stored.pop(0) if len(self.stored) > 1 else self.stored[0]
+            return client.ModeStatus(
+                mode_key=client.MODE_TIME_OF_USE,
+                mode_name="Time of Use (TOU)",
+                current_mode_id=1101,
+                time_of_use_reserve=tou,
+                self_consumption_reserve=tou,
+                emergency_backup_reserve=100,
+            )
+
+        async def get_mode(self) -> Any:
+            return (client.MODE_TIME_OF_USE, 20)
+
+        async def set_reserve(self, work_mode: int, soc: int) -> None:
+            self.reserves.append((work_mode, soc))
+
+        async def set_mode(self, mode: Any) -> None:
+            raise AssertionError("a reserve change must not switch modes")
+
+    # Allowed during Storm Hedge: it changes no mode.
+    coord.client = ReserveOnlyClient([20, 30])
+    await coord.async_set_mode_reserve("self_use", 30)
+    assert coord.client.reserves == [(2, 30)]
+    assert coord.data.mode_status.self_consumption_reserve == 30
+
+    coord.client = ReserveOnlyClient([30])
+    await coord.async_set_battery_reserve(30)
+    assert coord.client.reserves == [(1, 30)]
+
+    coord.client = ReserveOnlyClient([20])
+    try:
+        await coord.async_set_mode_reserve("time_of_use", 30)
+    except coordinator.HomeAssistantError:
+        pass
+    else:
+        raise AssertionError("an unstored reserve must be reported")
 
     class StormClient:
         def __init__(self) -> None:
