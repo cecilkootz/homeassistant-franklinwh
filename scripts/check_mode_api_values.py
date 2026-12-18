@@ -93,9 +93,13 @@ def load_client_module() -> types.ModuleType:
     package.__path__ = []
     sys.modules[CLIENT_PACKAGE] = package
     _load_module(f"{CLIENT_PACKAGE}.api", COMPONENT / "franklinwh" / "api.py")
-    return _load_module(
+    client = _load_module(
         f"{CLIENT_PACKAGE}.client", COMPONENT / "franklinwh" / "client.py"
     )
+    client.local = _load_module(
+        f"{CLIENT_PACKAGE}.local", COMPONENT / "franklinwh" / "local.py"
+    )
+    return client
 
 
 def load_coordinator_module(client: types.ModuleType) -> types.ModuleType:
@@ -110,6 +114,7 @@ def load_coordinator_module(client: types.ModuleType) -> types.ModuleType:
     franklinwh.Mode = client.Mode
     sys.modules[f"{COORD_PACKAGE}.franklinwh"] = franklinwh
     sys.modules[f"{COORD_PACKAGE}.franklinwh.client"] = client
+    sys.modules[f"{COORD_PACKAGE}.franklinwh.local"] = client.local
 
     _load_module(f"{COORD_PACKAGE}.const", COMPONENT / "const.py")
     return _load_module(f"{COORD_PACKAGE}.coordinator", COMPONENT / "coordinator.py")
@@ -343,6 +348,9 @@ async def main() -> None:
 
     coordinator = load_coordinator_module(client)
     coord = object.__new__(coordinator.FranklinWHCoordinator)
+    coord.direct_connect = None
+    coord.modbus = None
+    coord._cloud_interval = 60
     coord.data = coordinator.FranklinWHData(
         stats=object(),
         mode_status=client.ModeStatus(
@@ -531,6 +539,7 @@ async def main() -> None:
     storm_client = StormClient()
     coord.client = storm_client
     coord._storms_fetched_at = None
+    coord._storms_active = False
     enabled = client.ModeStatus(None, None, None, None, None, None, storm_hedge_enabled=True)
     disabled = client.ModeStatus(None, None, None, None, None, None, storm_hedge_enabled=False)
     assert await coord._fetch_storms(2202, disabled) == []
@@ -552,6 +561,328 @@ async def main() -> None:
 
     assert await StatusClient({"mode": "6"}).get_running_mode_id() == 6
     assert await StatusClient({}).get_running_mode_id() is None
+
+
+    await local_checks(client, coordinator)
+
+
+# Replies captured from a real aGate (firmware V10R10B91D00, 3 aPowers), serials replaced.
+POWER_FLOW = {
+    "opt": 0, "result": 0, "reason": 0, "mode": 133476, "run_status": 2,
+    "name": "Self-Consumption", "elecnet_state": 0,
+    "fhpSn": ["AP1", "AP2", "AP3"], "fhpPower": [0.62, 0.62, 0.62],
+    "fhpSoc": [96.6, 96.7, 96.7], "p_uti": -8, "p_sun": -6, "p_gen": 0,
+    "p_fhp": 1858, "p_load": 1845, "kwh_uti_in": 19.07, "kwh_uti_out": 9.79,
+    "kwh_sun": 27.44, "kwh_gen": 0, "kwh_fhp_di": 1.07, "kwh_fhp_chg": 0,
+    "kwh_load": 37.78, "soc": 96.49, "t_amb": 218, "pro_load": [0, 1, 0],
+    "genStat": 0, "offgridreason": 0,
+}
+MODE_LIST = {
+    "current_id": 133476, "result": 0, "opt": 1,
+    "list": [
+        {"id": 85273, "name": "Residential Service", "electricity_type": 2,
+         "reserved_soc": 60, "scheduling_type": 1},
+        {"id": 133476, "name": "Self-Consumption", "electricity_type": 1,
+         "reserved_soc": 55, "scheduling_type": 2},
+        {"id": 45359, "name": "Emergency Backup", "electricity_type": 1,
+         "reserved_soc": 100, "scheduling_type": 3},
+    ],
+}
+GRID = {"opt": 0, "gridLineVol": 2411, "gridFreq": 59.95, "result": 0, "reason": 0}
+OFFGRID = {"opt": 0, "result": 0, "reason": 0, "offgridState": 0, "offgridSet": 0, "offgridSoc": 5}
+METER = {"SW1ExpPower": 12, "SW2ExpPower": 0, "CarSWPower": 0, "SW1ExpEnergy": 1686,
+         "SW2ExpEnergy": 2038, "CarSWExpEnergy": 17056, "CarSWImpEnergy": 379}
+CIRCUITS = {
+    "opt": 0, "result": 0, "reason": 0, "SwMerge": 0,
+    **{f"Sw{i}{k}": v for i in (1, 2, 3) for k, v in
+       (("Name", f"Circuits {i}"), ("MsgType", 0), ("Mode", 0), ("ProLoad", 0))},
+}
+
+
+class FakeAgate:
+    """A Direct Connect server answering from canned blocks; records writes."""
+
+    def __init__(self, local: types.ModuleType, serial: str = "SERIAL123") -> None:
+        self.local = local
+        self.serial = serial
+        self.blocks = {
+            1301: dict(POWER_FLOW), 1409: dict(CIRCUITS), 1411: dict(METER),
+            1707: dict(GRID), 1723: dict(OFFGRID), 1725: dict(MODE_LIST),
+        }
+        self.writes: list[tuple[int, dict[str, Any]]] = []
+        self.equip_nos: list[str] = []
+        self.apply_writes = True
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        buf = b""
+        while (frame := self.local.decode_frame(buf)) is None:
+            buf += await reader.read(4096)
+        cmd, data = frame["cmdType"], frame["dataArea"]
+        self.equip_nos.append(frame["equipNo"])
+        if cmd == 1101:
+            reply = {"opt": 0, "result": 1, "reason": -2, "IBG_SN": self.serial, "IBG_VER": "TEST"}
+        elif data.get("opt") in (1, 3) and cmd != 1725:
+            self.writes.append((cmd, data))
+            if self.apply_writes and cmd == 1727:
+                self.blocks[1301]["mode"] = data["current_id"]
+                self.blocks[1725]["current_id"] = data["current_id"]
+            elif self.apply_writes:
+                self.blocks[cmd].update({k: v for k, v in data.items() if k != "opt"})
+            reply = {"opt": data["opt"], "result": 0, "reason": 0}
+        elif cmd in self.blocks:
+            reply = self.blocks[cmd]
+        else:
+            reply = {"result": 1}
+        writer.write(self.local.encode_frame(cmd + 1, self.serial, reply, frame["snno"]))
+        await writer.drain()
+        writer.close()
+
+
+async def local_checks(client: types.ModuleType, coordinator: types.ModuleType) -> None:
+    local = client.local
+
+    assert local._seed("00000000") == 0xA5
+    frame = local.encode_frame(1301, "SERIAL123", {"opt": 0, "name": "Ünïcode"}, 7)
+    assert frame.startswith(b'{"cmdType":1301,"equipNo":"SERIAL123",')
+    assert b'"opt"' not in frame  # obfuscated
+    decoded = local.decode_frame(frame)
+    assert decoded["dataArea"] == {"opt": 0, "name": "Ünïcode"} and decoded["snno"] == 7
+    assert local.decode_frame(frame[:-3]) is None
+
+    stats = local.stats_from_local(POWER_FLOW, METER, GRID, OFFGRID, None)
+    cur, tot = stats.current, stats.totals
+    assert abs(cur.battery_use - 1.858) < 1e-9 and abs(cur.grid_use + 0.008) < 1e-9
+    assert cur.home_load == 1.845 and cur.switch_1_load == 12
+    assert cur.running_mode_id == 133476 and cur.grid_status == client.GridStatus.NORMAL
+    assert cur.apower_power_by_sn == {"AP1": 0.62, "AP2": 0.62, "AP3": 0.62}
+    assert cur.apower_soc_by_sn["AP2"] == 96.7
+    assert tot.ambient_temperature == 21.8 and tot.grid_import == 19.07
+    assert tot.switch_1_use == 1686 and tot.solar_to_home is None
+    cloud_totals = client.Totals(*([0.0] * 11 + [17.64] + [0.0] * 8))
+    assert local.stats_from_local(POWER_FLOW, None, None, None, cloud_totals).totals.solar_to_home == 17.64
+    assert local.stats_from_local({**POWER_FLOW, "mode": 0}, None, None, None, None).current.running_mode_id is None
+
+    status = client.GridStatus
+    assert local.grid_status_from_local(POWER_FLOW, GRID, {"offgridSet": 1}) == status.OFF
+    assert local.grid_status_from_local(POWER_FLOW, {"gridLineVol": 12}, OFFGRID) == status.DOWN
+    assert local.grid_status_from_local({"elecnet_state": 1}, None, None) == status.DOWN
+    assert local.grid_status_from_local(POWER_FLOW, None, None) == status.NORMAL
+
+    cloud_ms = client.ModeStatus(None, None, None, None, None, None, storm_hedge_enabled=True)
+    ms = local.mode_status_from_local(MODE_LIST, cloud_ms)
+    assert ms.mode_key == client.MODE_SELF_CONSUMPTION and ms.current_mode_id == 133476
+    assert (ms.time_of_use_reserve, ms.self_consumption_reserve, ms.emergency_backup_reserve) == (60, 55, 100)
+    assert ms.profiles[45359] == client.MODE_EMERGENCY_BACKUP and ms.storm_hedge_enabled is True
+    two_tou = {"current_id": 1, "list": [
+        {"id": 1, "scheduling_type": 2}, {"id": 5, "name": "Default", "scheduling_type": 1},
+        {"id": 6, "name": "Tariff", "scheduling_type": 1}]}
+    assert local.select_local_profile(two_tou, 1) == 6
+    assert local.select_local_profile(two_tou, 3) is None
+
+    snap = local.ModbusSnapshot(soc=96.0, grid_kw=0.02, battery_kw=1.8, home_kw=None,
+                                solar_kw=0.0, work_mode=2, reserve=60)
+    merged = local.stats_from_modbus(snap, stats)
+    assert merged.current.battery_use == 1.8 and merged.current.home_load == 1.845
+    assert merged.totals is stats.totals
+
+    # SunSpec decoding, from registers read off the same aGate (map at base 0).
+    regs = {0: [0x5375, 0x6E53], 2: [1, 66], 70: [701, 153], 225: [713, 7],
+            234: [714, 43], 279: [0xFFFF, 0]}
+    m701 = [0] * 117
+    m701[10], m701[116] = 18, 0
+    m713 = [713, 7, 45000, 43421, 960, 979, 0, 0, 0xFFFF]
+    m714 = [0] * 18
+    m714[6] = 1900
+    vendor = [1, 0, 0, 0, 0, 0, 1900, 2, 60]
+    blocks = {(70, 117): m701, (225, 9): m713, (234, 18): m714, (local.VENDOR_BASE, 9): vendor}
+
+    class FakeSunSpec(local.SunSpecClient):
+        async def read_many(self, ranges):
+            out = []
+            for addr, count in ranges:
+                if count == 2 and addr in regs:
+                    out.append(regs[addr])
+                else:
+                    out.append(blocks.get((addr, count)))
+            return out
+
+    sunspec = FakeSunSpec("unused")
+    snap = await sunspec.snapshot()
+    assert sunspec.models == {1: 2, 701: 70, 713: 225, 714: 234}  # found at base 0
+    assert (snap.soc, snap.grid_kw, snap.battery_kw, snap.home_kw) == (96.0, 0.018, 1.9, 1.9)
+    assert (snap.work_mode, snap.reserve, snap.solar_kw) == (2, 60, 0.0)
+
+    # Direct Connect over a real socket.
+    agate = FakeAgate(local)
+    server = await asyncio.start_server(agate.handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        dc = local.DirectConnectClient("127.0.0.1", "serial123", port=port)
+        assert (await dc.power_flow())["p_fhp"] == 1858
+        assert agate.equip_nos == ["00000000", "SERIAL123"]
+        assert dc.firmware == "TEST"
+
+        wrong = local.DirectConnectClient("127.0.0.1", "OTHER", port=port)
+        try:
+            await wrong.power_flow()
+        except local.DirectConnectError as err:
+            assert "is not gateway" in str(err)
+        else:
+            raise AssertionError("must refuse a different gateway")
+
+        await dc.set_smart_circuits((None, True, None))
+        cmd, written = agate.writes[-1]
+        assert cmd == 1409 and written["Sw2Mode"] == 1 and written["Sw2ProLoad"] == 0
+        assert written["Sw2MsgType"] == 1 and written["Sw1MsgType"] == 0
+        assert written["Sw1Name"] == "Circuits 1"  # whole block written back
+
+        agate.blocks[1409]["SwMerge"] = 1
+        try:
+            await dc.set_smart_circuits((True, None, None))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("merged circuits must switch together")
+        agate.blocks[1409]["SwMerge"] = 0
+
+        agate.apply_writes = False
+        try:
+            await dc.set_smart_circuits((None, None, True))
+        except local.DirectConnectError:
+            pass
+        else:
+            raise AssertionError("an unapplied circuit change must raise")
+        try:
+            await dc.set_offgrid(True)
+        except local.DirectConnectError:
+            pass
+        else:
+            raise AssertionError("an unapplied off-grid change must raise")
+        agate.apply_writes = True
+        await dc.set_offgrid(True)
+        assert agate.writes[-1] == (1723, {"opt": 1, "offgridSet": 1, "offgridSoc": 5})
+        agate.blocks[1723]["offgridSet"] = 0
+
+        # Coordinator: local polling, fallbacks, and local-first writes.
+        coordinator.MODE_CONFIRM_DELAY = 0
+        coord = object.__new__(coordinator.FranklinWHCoordinator)
+        coord.direct_connect = dc
+        coord.modbus = None
+        coord.data = None
+        coord._cloud_interval = 60
+        coord._cloud_data = None
+        coord._cloud_fetched_at = None
+        coord._storms_fetched_at = None
+        coord._storms_active = False
+
+        cloud_calls: list[str] = []
+        cloud_data = coordinator.FranklinWHData(
+            stats=client.Stats(stats.current, cloud_totals),
+            apowers_info=[client.ApowerInfo("AP1", 10.0, 15.0, 0, 7.5, 50.0)],
+            mode_status=client.ModeStatus(None, None, None, None, None, None,
+                                          storm_hedge_enabled=False, tou_send_status=0),
+            benefit_info=client.BenefitInfo(1.5, "USD"),
+        )
+
+        async def fetch_cloud():
+            cloud_calls.append("cloud")
+            if isinstance(cloud_result[0], Exception):
+                raise cloud_result[0]
+            return cloud_result[0]
+
+        cloud_result: list[Any] = [cloud_data]
+        coord._fetch_cloud = fetch_cloud
+
+        data = await coord._update_local()
+        assert data.source == "direct_connect" and cloud_calls == ["cloud"]
+        assert data.stats.totals.solar_to_home == 17.64  # from the cloud
+        assert data.mode_status.self_consumption_reserve == 55  # from Direct Connect
+        assert data.mode_status.storm_hedge_enabled is False  # from the cloud
+        assert data.switch_state == (False, True, False)
+        assert data.benefit_info.savings_today == 1.5
+        apower = data.apowers_info[0]
+        assert apower.soc == 96.6 and apower.current_power == 0.62
+        assert abs(apower.remaining_power - 14.49) < 1e-9
+        assert cloud_data.apowers_info[0].soc == 50.0  # cloud copy untouched
+        coord.data = data
+
+        await coord._update_local()
+        assert cloud_calls == ["cloud"]  # not due yet
+
+        coord._cloud_fetched_at -= 61
+        cloud_result[0] = RuntimeError("cloud down")
+        data = await coord._update_local()
+        assert data.source == "direct_connect" and len(cloud_calls) == 2
+        await coord._update_local()
+        assert len(cloud_calls) == 2  # backs off after a failure
+
+        coord.direct_connect = local.DirectConnectClient("127.0.0.1", "serial123", port=1, timeout=1)
+
+        class FakeModbus:
+            async def snapshot(self):
+                return snap
+
+        coord.modbus = FakeModbus()
+        data = await coord._update_local()
+        assert data.source == "modbus" and data.stats.current.battery_use == 1.9
+        assert data.stats.totals.grid_import == 19.07  # kept from the last local read
+
+        coord.modbus = None
+        try:
+            await coord._update_local()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("with no local path and no cloud the update must fail")
+        cloud_result[0] = cloud_data
+        data = await coord._update_local()
+        assert data.source == "cloud"
+
+        coord.direct_connect = dc
+        coord.data = await coord._update_local()
+
+        class NoCloud:
+            def __getattr__(self, name):
+                raise AssertionError(f"cloud {name} used for a local write")
+
+        refreshes: list[bool] = []
+
+        async def refresh():
+            refreshes.append(True)
+
+        coord.client = NoCloud()
+        coord.async_request_refresh = refresh
+
+        await coord.async_set_operation_mode("time_of_use")
+        assert agate.writes[-1] == (1727, {"opt": 3, "current_id": 85273})
+        await coord.async_set_switch_state((True, None, None))
+        assert agate.writes[-1][1]["Sw1Mode"] == 1
+        await coord.async_set_grid_status(client.GridStatus.OFF)
+        assert agate.writes[-1][0] == 1723
+
+        class CloudModes:
+            def __init__(self):
+                self.set_modes = []
+
+            async def get_mode_status(self):
+                return client.ModeStatus(
+                    client.MODE_TIME_OF_USE, None, 85273, 60, 55, 100,
+                    profiles={85273: client.MODE_TIME_OF_USE, 133476: client.MODE_SELF_CONSUMPTION},
+                )
+
+            async def get_running_mode_id(self):
+                return 133476 if self.set_modes else 85273
+
+            async def set_mode(self, mode):
+                self.set_modes.append(mode)
+                agate.blocks[1301]["mode"] = 133476  # the cloud's change reaches the aGate
+
+        agate.apply_writes = False  # the aGate acknowledges but never switches
+        coord.client = CloudModes()
+        await coord.async_set_operation_mode("self_use")
+        assert agate.writes[-1] == (1727, {"opt": 3, "current_id": 133476})
+        assert coord.client.set_modes[0].workMode == 2  # fell back to the cloud
+    server.close()
 
 
 if __name__ == "__main__":

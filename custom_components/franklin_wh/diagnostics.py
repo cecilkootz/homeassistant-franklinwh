@@ -112,6 +112,13 @@ async def _async_get_coordinator_diagnostics(
             "profiles": coordinator.data.mode_status.profiles,
         }
 
+    diagnostics["local"] = {
+        "enabled": coordinator.direct_connect is not None,
+        "modbus_backup": coordinator.modbus is not None,
+        "source": coordinator.data.source,
+        "firmware": coordinator.direct_connect.firmware if coordinator.direct_connect else None,
+    }
+
     diagnostics["running_mode"] = {
         "running_mode_id": coordinator.data.running_mode_id,
         "running_mode_key": coordinator.data.running_mode_key,

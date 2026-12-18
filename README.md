@@ -69,10 +69,10 @@ This is a modern custom integration for [Home Assistant](https://www.home-assist
    - **Email Address**: Your FranklinWH account email
    - **Password**: Your FranklinWH account password
    - **Gateway ID**: Find this in the FranklinWH app under **More → Site Address → SN**
-   - **Use Local API** (optional): Enable for experimental local communication
-   - **Local Host** (optional): IP address of your FranklinWH gateway
 
 5. Click **Submit** and your devices will be added automatically!
+
+To use local access, open the integration's **Configure** page afterwards (see [Local Access](#-local-access)).
 
 ### Legacy YAML Configuration (Deprecated)
 
@@ -258,12 +258,11 @@ If you see "Device response timed out":
 4. **Disable local API**: If enabled, switch back to cloud polling
 5. **Wait and retry**: Gateway may be rebooting or updating
 
-### Local API Issues
-The local API is **experimental** and may not work:
-- Most users should use **cloud polling** (default)
-- Local API requires the gateway to support local communication
-- If local API times out, disable it and use cloud polling
-- Local API support depends on gateway firmware version
+### Local Access Issues
+- **Could not reach the aGate**: check the IP address, and that Home Assistant can reach port 9000 on it. Give the aGate a fixed IP in your router.
+- **Different gateway**: the IP belongs to another aGate; each entry only talks to its own.
+- **Modbus did not answer**: Modbus is often off by default (AU/NZ especially). Untick the Modbus backup, or ask your installer to enable SunSpec Modbus.
+- The **Data Source** diagnostic sensor shows whether the latest readings came from Direct Connect, Modbus or the cloud.
 
 ### Diagnostics
 To get detailed diagnostic information:
@@ -274,16 +273,24 @@ To get detailed diagnostic information:
 
 ---
 
-## 🔍 Local API Support (Experimental)
+## 🏠 Local Access
 
-This integration includes experimental support for local API communication. Currently, the FranklinWH library primarily uses cloud polling, but local API support is being explored.
+The integration can talk to the aGate on your network instead of through the FranklinWH cloud. Open **Settings → Devices & Services → FranklinWH → Configure**, choose **Local, with the cloud for the rest**, and enter the aGate's IP address.
 
-**To enable local API (when available):**
-1. Enable "Use Local API" during setup
-2. Enter your gateway's local IP address
-3. The integration will attempt local communication with faster polling (10 seconds vs 60 seconds)
+| | How it works with local access |
+|---|---|
+| Live power, battery, grid, solar, daily energy, per-aPower power and SoC, smart circuit state, operating mode, Storm Hedge override | **Local**, every 10 seconds |
+| Changing operating mode, smart circuits, grid connection | **Local**, confirmed by reading back; falls back to the cloud if the aGate doesn't apply it |
+| Reserves (read) | **Local** |
+| Reserves (write), Storm Hedge settings and storms, savings, estimated backup time, energy-flow breakdowns (solar→home etc.), aPower ratings | **Cloud**, at the cloud update interval |
 
-> 📝 **Note**: Local API support depends on the underlying `franklinwh` Python library and may not be fully functional yet. This is an area of active development.
+- **Direct Connect** (TCP port 9000) is the FranklinWH app's own local channel. It is undocumented, so a firmware update could change or block it.
+- **SunSpec Modbus** (TCP port 502, optional) is used read-only as a backup: if Direct Connect stops answering, power and battery readings continue from Modbus.
+- If neither local path answers, the cloud takes over until the aGate is back.
+
+> ⚠️ **Security:** neither port has a password, and port 9000 accepts control commands. Never expose them to the internet.
+
+Local access builds on protocol research published by [david2069](https://github.com/david2069/franklinwh-direct-connect-api), [npds188](https://github.com/npds188/homeassistant-franklinwh-local) and [voidstarr](https://github.com/voidstarr/franklinwh_local). Tested read-only against an aGate on firmware V10R10B91D00 with three aPowers.
 
 ---
 

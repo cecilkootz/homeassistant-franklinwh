@@ -24,13 +24,25 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .const import (
+    CONF_CONNECTION,
     CONF_GATEWAY_ID,
+    CONF_HOST,
+    CONF_MODBUS,
+    CONF_SCAN_INTERVAL,
+    CONNECTION_CLOUD,
+    CONNECTION_LOCAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
 from .coordinator import AUTH_STATE_KEY
+from .franklinwh.local import DirectConnectClient, LocalError, SunSpecClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -187,6 +199,22 @@ class FranklinWHConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return FranklinWHOptionsFlow()
 
 
+async def validate_local(gateway_id: str, host: str, modbus: bool) -> str | None:
+    """Check the aGate answers locally; return an error key, or None."""
+    try:
+        await DirectConnectClient(host, gateway_id).identify()
+    except LocalError as err:
+        _LOGGER.warning("Direct Connect check failed for %s: %s", host, err)
+        return "local_wrong_gateway" if "is not gateway" in str(err) else "local_cannot_connect"
+    if modbus:
+        try:
+            await SunSpecClient(host).snapshot()
+        except LocalError as err:
+            _LOGGER.warning("Modbus check failed for %s: %s", host, err)
+            return "modbus_cannot_connect"
+    return None
+
+
 class FranklinWHOptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for FranklinWH."""
 
@@ -194,24 +222,49 @@ class FranklinWHOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+        errors: dict[str, str] = {}
+        options = {**self.config_entry.options, **(user_input or {})}
 
-        # Get current values
-        scan_interval = self.config_entry.options.get(
-            "scan_interval",
-            DEFAULT_SCAN_INTERVAL,
-        )
+        if user_input is not None:
+            if user_input[CONF_CONNECTION] == CONNECTION_LOCAL:
+                host = (user_input.get(CONF_HOST) or "").strip()
+                if not host:
+                    errors[CONF_HOST] = "host_required"
+                elif error := await validate_local(
+                    self.config_entry.data[CONF_GATEWAY_ID],
+                    host,
+                    user_input.get(CONF_MODBUS, True),
+                ):
+                    errors["base"] = error
+                else:
+                    user_input[CONF_HOST] = host
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
 
         data_schema = vol.Schema(
             {
-                vol.Optional("scan_interval", default=scan_interval): vol.All(
-                    vol.Coerce(int), vol.Range(min=30, max=3600)
+                vol.Required(
+                    CONF_CONNECTION,
+                    default=options.get(CONF_CONNECTION, CONNECTION_CLOUD),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[CONNECTION_CLOUD, CONNECTION_LOCAL],
+                        translation_key=CONF_CONNECTION,
+                        mode=SelectSelectorMode.LIST,
+                    )
                 ),
+                vol.Optional(
+                    CONF_HOST, description={"suggested_value": options.get(CONF_HOST)}
+                ): cv.string,
+                vol.Optional(CONF_MODBUS, default=options.get(CONF_MODBUS, True)): bool,
+                vol.Optional(
+                    CONF_SCAN_INTERVAL,
+                    default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+                ): vol.All(vol.Coerce(int), vol.Range(min=30, max=3600)),
             }
         )
 
-        return self.async_show_form(step_id="init", data_schema=data_schema)
+        return self.async_show_form(step_id="init", data_schema=data_schema, errors=errors)
 
 
 class CannotConnect(HomeAssistantError):
