@@ -15,6 +15,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    EntityCategory,
     PERCENTAGE,
     UnitOfEnergy,
     UnitOfPower,
@@ -33,7 +34,9 @@ from .franklinwh.client import (
     ApowerInfo,
     GridStatus,
     MODE_EMERGENCY_BACKUP,
+    MODE_LABELS,
     MODE_SELF_CONSUMPTION,
+    MODE_STORM_HEDGE,
     MODE_TIME_OF_USE,
 )
 
@@ -51,6 +54,14 @@ class FranklinWHSensorEntityDescription(SensorEntityDescription):
 APOWER_STATUS_MAP = {
     0: "Normal",
 }
+
+
+RUNNING_MODE_LABELS = {**MODE_LABELS, MODE_STORM_HEDGE: "Storm Hedge"}
+
+
+def _running_mode_label(data: FranklinWHData) -> str | None:
+    """Return the mode the gateway is actually running, as a label."""
+    return RUNNING_MODE_LABELS.get(data.running_mode_key)
 
 
 GRID_STATUS_LABELS = {
@@ -117,8 +128,27 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
         key="operation_mode",
         name="Operation Mode",
         device_class=SensorDeviceClass.ENUM,
-        options=["Time of Use (TOU)", "Self-Consumption", "Emergency Backup"],
+        options=list(MODE_LABELS.values()),
         value_fn=lambda data: _mode_label_from_data(data),
+    ),
+    FranklinWHSensorEntityDescription(
+        key="running_mode",
+        name="Running Mode",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(RUNNING_MODE_LABELS.values()),
+        value_fn=_running_mode_label,
+    ),
+    FranklinWHSensorEntityDescription(
+        key="tou_send_status",
+        name="TOU Send Status",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.mode_status.tou_send_status if data.mode_status else None,
+    ),
+    FranklinWHSensorEntityDescription(
+        key="stop_mode",
+        name="Stop Mode",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.mode_status.stop_mode if data.mode_status else None,
     ),
     FranklinWHSensorEntityDescription(
         key="grid_status",

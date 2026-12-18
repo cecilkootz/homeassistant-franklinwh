@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
 import json
@@ -87,6 +87,7 @@ def empty_stats():
             GridStatus.NORMAL,
             None,
             {},
+            None,
         ),
         Totals(
             0.0,
@@ -172,6 +173,9 @@ class Current:
     grid_status: GridStatus
     mode_name: str | None
     apower_power_by_sn: dict[str, float]
+    # The profile id the gateway is running, or an override code such as
+    # STORM_HEDGE_MODE_ID. Some polls omit it.
+    running_mode_id: int | None = None
 
 
 @dataclass
@@ -218,6 +222,11 @@ class ModeStatus:
     time_of_use_reserve: int | None
     self_consumption_reserve: int | None
     emergency_backup_reserve: int | None
+    storm_hedge_enabled: bool | None = None
+    tou_send_status: int | None = None
+    stop_mode: int | None = None
+    # Profile ids are per site, so the running mode id is resolved through these.
+    profiles: dict[int, str] = field(default_factory=dict)
 
     @property
     def current_reserve(self) -> int | None:
@@ -256,6 +265,16 @@ class ChargePowerDetails:
 
 
 @dataclass
+class StormEvent:
+    """A storm Storm Hedge is preparing for or responding to."""
+
+    id: int | None
+    severity: str | None
+    onset: str | None  # gateway local time, "YYYY-MM-DD HH:MM:SS"
+    duration_minutes: int | None
+
+
+@dataclass
 class ApowerInfo:
     """Information about an individual aPower battery unit in the cluster."""
 
@@ -271,6 +290,14 @@ class ApowerInfo:
 MODE_TIME_OF_USE = "time_of_use"
 MODE_SELF_CONSUMPTION = "self_consumption"
 MODE_EMERGENCY_BACKUP = "emergency_backup"
+MODE_SMART_ENERGY_DISPATCH = "smart_energy_dispatch"
+MODE_STORM_HEDGE = "storm_hedge"
+
+# Reported as the running mode while Storm Hedge holds the battery in backup.
+STORM_HEDGE_MODE_ID = 6
+
+# Accepted, or queued until an offline gateway reconnects.
+COMMAND_ACCEPTED_CODES = (200, 176)
 
 MODE_MAP = {
     9322: MODE_TIME_OF_USE,
@@ -282,133 +309,44 @@ WORK_MODE_MAP = {
     1: MODE_TIME_OF_USE,
     2: MODE_SELF_CONSUMPTION,
     3: MODE_EMERGENCY_BACKUP,
+    7: MODE_SMART_ENERGY_DISPATCH,
 }
 
 MODE_LABELS = {
     MODE_TIME_OF_USE: "Time of Use (TOU)",
     MODE_SELF_CONSUMPTION: "Self-Consumption",
     MODE_EMERGENCY_BACKUP: "Emergency Backup",
+    MODE_SMART_ENERGY_DISPATCH: "Energy Optimizer",
 }
 
 
 class Mode:
-    """Represents an operating mode for the FranklinWH gateway.
+    """A requested operating mode and its reserve.
 
-    Provides static methods to create specific modes (time of use, emergency backup, self consumption)
-    and generates payloads for API requests to set the gateway's operating mode.
-
-    Attributes:
-    ----------
-    soc : int
-        The state of charge value for the mode.
-    currendId : int | None
-        The current mode identifier.
-    workMode : int | None
-        The work mode value.
-
-    Methods:
-    -------
-    time_of_use(soc)
-        Create a time of use mode instance.
-    emergency_backup(soc)
-        Create an emergency backup mode instance.
-    self_consumption(soc)
-        Create a self consumption mode instance.
-    payload(gateway)
-        Generate the payload dictionary for API requests.
+    Profile ids are per site, so set_mode() resolves them from the gateway.
     """
 
     @staticmethod
     def time_of_use(soc: int):
-        """Create a time of use mode instance.
-
-        Parameters
-        ----------
-        soc : int
-            The state of charge value for the mode.
-
-        Returns:
-        -------
-        Mode
-            An instance of Mode configured for time of use.
-        """
-        mode = Mode(soc)
-        mode.currendId = 9322
-        mode.workMode = 1
-        return mode
+        """Create a time of use mode instance."""
+        return Mode(soc, work_mode=1, old_index=3)
 
     @staticmethod
     def emergency_backup(soc: int):
-        """Create an emergency backup mode instance.
-
-        Parameters
-        ----------
-        soc : int
-            The state of charge value for the mode.
-
-        Returns:
-        -------
-        Mode
-            An instance of Mode configured for emergency backup.
-        """
-        mode = Mode(soc)
-        mode.currendId = 9324
-        mode.workMode = 3
-        return mode
+        """Create an emergency backup mode instance."""
+        return Mode(soc, work_mode=3, old_index=1)
 
     @staticmethod
     def self_consumption(soc: int):
-        """Create a self consumption mode instance.
+        """Create a self consumption mode instance."""
+        return Mode(soc, work_mode=2, old_index=2)
 
-        Parameters
-        ----------
-        soc : int
-            The state of charge value for the mode.
-
-        Returns:
-        -------
-        Mode
-            An instance of Mode configured for self consumption.
-        """
-        mode = Mode(soc)
-        mode.currendId = 9323
-        mode.workMode = 2
-        return mode
-
-    def __init__(self, soc: int) -> None:
-        """Initialize a Mode instance with the given state of charge.
-
-        Parameters
-        ----------
-        soc : int
-            The state of charge value for the mode.
-        """
+    def __init__(self, soc: int, work_mode: int, old_index: int) -> None:
+        """Initialize a Mode instance."""
         self.soc = soc
-        self.currendId = None
-        self.workMode = None
-
-    def payload(self, gateway) -> dict:
-        """Generate the payload dictionary for API requests to set the gateway's operating mode.
-
-        Parameters
-        ----------
-        gateway : str
-            The gateway identifier.
-
-        Returns:
-        -------
-        dict
-            The payload dictionary for the API request.
-        """
-        return {
-            "currendId": str(self.currendId),
-            "gatewayId": gateway,
-            "lang": "EN_US",
-            "oldIndex": "1",  # Who knows if this matters
-            "soc": str(self.soc),
-            "stromEn": "1",
-            "workMode": str(self.workMode),
-        }
+        self.workMode = work_mode
+        # Fallback only: the app sends the profile's own oldIndex.
+        self.oldIndex = old_index
 
 
 class SwitchState(tuple[bool | None, bool | None, bool | None]):
@@ -463,6 +401,10 @@ class DeviceTimeoutException(Exception):
 
 class GatewayOfflineException(Exception):
     """raised when the gateway is offline."""
+
+
+class CommandRejectedException(Exception):
+    """raised when the cloud refuses a command or reports it did not take."""
 
 
 class ApiUnavailableException(Exception):
@@ -848,27 +790,128 @@ class Client(HttpClientFactory):
         data = (await self._mqtt_send(payload))["result"]["dataArea"]
         return json.loads(data)
 
+    @staticmethod
+    def _check_command(res: dict, action: str) -> int:
+        """Raise unless the cloud accepted a command."""
+        code = res.get("code")
+        if code not in COMMAND_ACCEPTED_CODES:
+            raise CommandRejectedException(f"{action} rejected ({code}): {res.get('message')}")
+        return code
+
+    def _select_profile(self, tou_data: dict, work_mode: int) -> dict | None:
+        """Pick the profile a mode switch should target.
+
+        A site can have several profiles with the same workMode (e.g. a tariff
+        plus "Default"); prefer the active one, then any not named Default.
+        """
+        candidates = [
+            item
+            for item in tou_data.get("list") or []
+            if isinstance(item, dict) and self._to_int(item.get("workMode")) == work_mode
+        ]
+        if not candidates:
+            return None
+        active_id = self._to_int(tou_data.get("currendId"))
+        for item in candidates:
+            if self._to_int(item.get("id")) == active_id:
+                return item
+        for item in candidates:
+            if str(item.get("name", "")).strip().lower() != "default":
+                return item
+        return candidates[0]
+
+    async def _storm_hedge_flag(self, tou_data: dict) -> int:
+        """Return the user's Storm Hedge setting, which updateTouMode overwrites."""
+        value = self._to_int(tou_data.get("stromEn"))
+        if value is None:
+            settings = await self.get_storm_settings()
+            value = self._to_int(settings.get("enableStorm"))
+        if value is None:
+            raise CommandRejectedException(
+                "Storm Hedge setting is unknown; refusing to overwrite it"
+            )
+        return value
+
     async def set_mode(self, mode):
-        """Set the operating mode of the FranklinWH gateway."""
-        url = DEFAULT_URL_BASE + "hes-gateway/terminal/tou/updateTouMode"
-        payload = mode.payload(self.gateway)
-        # The cloud API now uses per-site mode IDs. Resolve current IDs from TOU list.
-        try:
-            tou_data = await self.get_gateway_tou_list()
-            for item in tou_data.get("list", []):
-                if not isinstance(item, dict):
-                    continue
-                if self._to_int(item.get("workMode")) == mode.workMode:
-                    mode_id = self._to_int(item.get("id"))
-                    if mode_id is not None:
-                        payload["currendId"] = str(mode_id)
-                    if "oldIndex" in item:
-                        payload["oldIndex"] = str(item["oldIndex"])
-                    break
-        except Exception:
-            # Fall back to the static IDs used by older firmware.
-            pass
-        await self._post_form(url, payload)
+        """Set the operating mode, sending the parameters the app sends."""
+        tou_data = await self.get_gateway_tou_list()
+        profile = self._select_profile(tou_data, mode.workMode)
+        if profile is None:
+            raise CommandRejectedException(
+                f"Gateway has no profile for workMode {mode.workMode}"
+            )
+        old_index = self._to_int(profile.get("oldIndex"))
+        params = {
+            "currendId": self._to_int(profile.get("id")),
+            "workMode": mode.workMode,
+            "oldIndex": old_index if old_index is not None else mode.oldIndex,
+            "electricityType": self._to_int(profile.get("electricityType")) or 1,
+        }
+        if mode.workMode == 3:
+            # Until changed; nextWorkMode only applies to timed backups.
+            params.update({"backupForeverFlag": 1, "nextWorkMode": 2})
+        else:
+            params.update(
+                {"soc": mode.soc, "stromEn": await self._storm_hedge_flag(tou_data)}
+            )
+
+        url = self.url_base + "hes-gateway/terminal/tou/updateTouModeV2"
+        res = await self._post(url, None, params)
+        if self._check_command(res, "updateTouModeV2") == 176:
+            self.logger.warning("Mode change queued until the gateway reconnects")
+
+    async def set_reserve(self, work_mode: int, soc: int) -> None:
+        """Set a mode's backup reserve without switching to that mode."""
+        tou_data = await self.get_gateway_tou_list()
+        profile = self._select_profile(tou_data, work_mode)
+        if profile is None:
+            raise CommandRejectedException(f"Gateway has no profile for workMode {work_mode}")
+        if profile.get("editSocFlag") is False:
+            raise CommandRejectedException(
+                f"The reserve for workMode {work_mode} is not adjustable on this gateway"
+            )
+        min_soc = self._to_int(profile.get("minSoc"))
+        max_soc = self._to_int(profile.get("maxSoc"))
+        if (min_soc is not None and soc < min_soc) or (max_soc is not None and soc > max_soc):
+            raise ValueError(f"Reserve must be between {min_soc}% and {max_soc}%")
+
+        params = {
+            "workMode": work_mode,
+            "electricityType": self._to_int(profile.get("electricityType")) or 1,
+            "soc": soc,
+        }
+        url = self.url_base + "hes-gateway/terminal/tou/updateSocV2"
+        self._check_command(await self._post(url, None, params), "updateSocV2")
+
+    async def get_running_mode_id(self) -> int | None:
+        """Return the profile id or override code the gateway reports it is running."""
+        return self._to_int((await self._status()).get("mode"))
+
+    async def get_storm_settings(self) -> dict:
+        """Get Storm Hedge settings (enableStorm, advanceBackupTime, ...)."""
+        url = self.url_base + "hes-gateway/terminal/weather/getStormSetting"
+        return (await self._get(url, {"equipNo": self.gateway})).get("result") or {}
+
+    async def set_storm_hedge(self, enabled: bool) -> None:
+        """Turn Storm Hedge on or off."""
+        url = self.url_base + "hes-gateway/terminal/weather/switchStorm"
+        payload = json.dumps({"equipNo": self.gateway, "stormEn": int(enabled)})
+        self._check_command(await self._post(url, payload, {}), "switchStorm")
+
+    async def get_progressing_storms(self) -> list[StormEvent]:
+        """Get storms Storm Hedge is currently tracking."""
+        url = self.url_base + "hes-gateway/terminal/weather/getProgressingStormList"
+        result = (await self._get(url, {"equipNo": self.gateway})).get("result") or []
+        return [
+            StormEvent(
+                id=self._to_int(item.get("id")),
+                severity=item.get("severity"),
+                onset=item.get("onset"),
+                duration_minutes=self._to_int(item.get("durationTime")),
+            )
+            for item in result
+            if isinstance(item, dict)
+        ]
 
     async def get_mode(self):
         """Get the current operating mode of the FranklinWH gateway."""
@@ -929,6 +972,7 @@ class Client(HttpClientFactory):
                 grid_status,
                 data.get("name"),
                 apower_power_by_sn,
+                self._to_int(data.get("mode")),
             ),
             Totals(
                 battery_charge_total,
@@ -1100,10 +1144,18 @@ class Client(HttpClientFactory):
         time_of_use_reserve: int | None = None
         self_consumption_reserve: int | None = None
         emergency_backup_reserve: int | None = None
+        storm_hedge_enabled: bool | None = None
+        tou_send_status: int | None = None
+        stop_mode: int | None = None
+        profiles: dict[int, str] = {}
 
         try:
             result = await self.get_gateway_tou_list()
             current_mode_id = self._to_int(result.get("currendId"))
+            storm_flag = self._to_int(result.get("stromEn"))
+            storm_hedge_enabled = None if storm_flag is None else bool(storm_flag)
+            tou_send_status = self._to_int(result.get("touSendStatus"))
+            stop_mode = self._to_int(result.get("stopMode"))
 
             for item in result.get("list", []):
                 if not isinstance(item, dict):
@@ -1112,6 +1164,9 @@ class Client(HttpClientFactory):
                 this_mode_key = WORK_MODE_MAP.get(work_mode)
                 if this_mode_key is None:
                     continue
+                profile_id = self._to_int(item.get("id"))
+                if profile_id is not None:
+                    profiles[profile_id] = this_mode_key
 
                 soc = self._reserve_soc_from_tou_item(item, this_mode_key)
                 if this_mode_key == MODE_TIME_OF_USE:
@@ -1169,6 +1224,10 @@ class Client(HttpClientFactory):
             time_of_use_reserve=time_of_use_reserve,
             self_consumption_reserve=self_consumption_reserve,
             emergency_backup_reserve=emergency_backup_reserve,
+            storm_hedge_enabled=storm_hedge_enabled,
+            tou_send_status=tou_send_status,
+            stop_mode=stop_mode,
+            profiles=profiles,
         )
 
     @staticmethod

@@ -11,7 +11,11 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers import device_registry as dr
 import voluptuous as vol
 
@@ -27,6 +31,7 @@ from .coordinator import AUTH_STATE_KEY, FranklinWHCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.SELECT,
@@ -81,16 +86,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         mode = call.data.get("mode")
         try:
             await coordinator.async_set_operation_mode(mode)
+        except HomeAssistantError:
+            raise
         except Exception as err:
-            _LOGGER.error("Failed to set operation mode: %s", err)
+            raise HomeAssistantError(f"Failed to set operation mode: {err}") from err
 
     async def handle_set_battery_reserve(call: ServiceCall) -> None:
         """Handle the set_battery_reserve service call."""
         reserve_percent = call.data.get("reserve_percent")
         try:
             await coordinator.async_set_battery_reserve(reserve_percent)
+        except HomeAssistantError:
+            raise
         except Exception as err:
-            _LOGGER.error("Failed to set battery reserve: %s", err)
+            raise HomeAssistantError(f"Failed to set battery reserve: {err}") from err
 
     async def handle_set_mode_reserve(call: ServiceCall) -> None:
         """Handle the set_mode_reserve service call."""
@@ -98,8 +107,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         reserve_percent = call.data.get("reserve_percent")
         try:
             await coordinator.async_set_mode_reserve(mode, reserve_percent)
+        except HomeAssistantError:
+            raise
         except Exception as err:
-            _LOGGER.error("Failed to set reserve for mode %s: %s", mode, err)
+            raise HomeAssistantError(
+                f"Failed to set reserve for mode {mode}: {err}"
+            ) from err
 
     # Register services only once
     if not hass.services.has_service(DOMAIN, SERVICE_SET_OPERATION_MODE):
