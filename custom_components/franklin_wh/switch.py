@@ -28,7 +28,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up FranklinWH switches."""
     coordinator: FranklinWHCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[SwitchEntity] = [GridSwitch(coordinator, entry)]
+    entities: list[SwitchEntity] = [
+        GridSwitch(coordinator, entry),
+        StormHedgeSwitch(coordinator, entry),
+    ]
 
     if not coordinator.last_update_success:
         await coordinator.async_refresh()
@@ -209,3 +212,45 @@ class GridSwitch(CoordinatorEntity[FranklinWHCoordinator], SwitchEntity):
         if self.is_on:
             return "mdi:transmission-tower"
         return "mdi:transmission-tower-off"
+
+
+class StormHedgeSwitch(CoordinatorEntity[FranklinWHCoordinator], SwitchEntity):
+    """Storm Hedge: switch to backup ahead of severe weather."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Storm Hedge"
+    _attr_icon = "mdi:weather-lightning-rainy"
+
+    def __init__(self, coordinator: FranklinWHCoordinator, entry: ConfigEntry) -> None:
+        """Initialize the Storm Hedge switch."""
+        super().__init__(coordinator)
+        gateway_id = entry.data[CONF_GATEWAY_ID]
+        self._attr_unique_id = f"{gateway_id}_storm_hedge"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, gateway_id)},
+            name=f"FranklinWH {gateway_id[-6:]}",
+            manufacturer=MANUFACTURER,
+            model=MODEL,
+            sw_version=entry.data.get("sw_version"),
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether Storm Hedge is enabled."""
+        data = self.coordinator.data
+        if data is None or data.mode_status is None:
+            return None
+        return data.mode_status.storm_hedge_enabled
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return super().available and self.is_on is not None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable Storm Hedge."""
+        await self.coordinator.async_set_storm_hedge(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Disable Storm Hedge."""
+        await self.coordinator.async_set_storm_hedge(False)

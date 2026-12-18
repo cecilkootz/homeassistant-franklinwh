@@ -106,7 +106,18 @@ async def _async_get_coordinator_diagnostics(
             "time_of_use_reserve": coordinator.data.mode_status.time_of_use_reserve,
             "self_consumption_reserve": coordinator.data.mode_status.self_consumption_reserve,
             "emergency_backup_reserve": coordinator.data.mode_status.emergency_backup_reserve,
+            "storm_hedge_enabled": coordinator.data.mode_status.storm_hedge_enabled,
+            "tou_send_status": coordinator.data.mode_status.tou_send_status,
+            "stop_mode": coordinator.data.mode_status.stop_mode,
+            "profiles": coordinator.data.mode_status.profiles,
         }
+
+    diagnostics["running_mode"] = {
+        "running_mode_id": coordinator.data.running_mode_id,
+        "running_mode_key": coordinator.data.running_mode_key,
+        "storm_hedge_active": coordinator.data.storm_hedge_active,
+        "storms": [vars(storm) for storm in coordinator.data.storms],
+    }
 
     if coordinator.data.system_overview:
         diagnostics["system_overview"] = {

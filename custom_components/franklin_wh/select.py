@@ -6,6 +6,7 @@ import logging
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -14,7 +15,9 @@ from .const import CONF_GATEWAY_ID, DOMAIN, MANUFACTURER, MODEL
 from .coordinator import FranklinWHCoordinator
 from .franklinwh.client import (
     MODE_EMERGENCY_BACKUP,
+    MODE_LABELS,
     MODE_SELF_CONSUMPTION,
+    MODE_SMART_ENERGY_DISPATCH,
     MODE_TIME_OF_USE,
 )
 
@@ -30,6 +33,7 @@ MODE_KEY_TO_OPTION = {
     MODE_TIME_OF_USE: "Time of Use (TOU)",
     MODE_SELF_CONSUMPTION: "Self-Consumption",
     MODE_EMERGENCY_BACKUP: "Emergency Backup",
+    MODE_SMART_ENERGY_DISPATCH: MODE_LABELS[MODE_SMART_ENERGY_DISPATCH],
 }
 
 
@@ -48,7 +52,8 @@ class FranklinWHModeSelect(CoordinatorEntity[FranklinWHCoordinator], SelectEntit
 
     _attr_has_entity_name = True
     _attr_name = "Mode"
-    _attr_options = list(MODE_OPTION_TO_SERVICE_MODE.keys())
+    # Energy Optimizer is listed so it displays, but can only be chosen in the app.
+    _attr_options = list(MODE_KEY_TO_OPTION.values())
 
     def __init__(self, coordinator: FranklinWHCoordinator, entry: ConfigEntry) -> None:
         """Initialize the mode select."""
@@ -71,7 +76,7 @@ class FranklinWHModeSelect(CoordinatorEntity[FranklinWHCoordinator], SelectEntit
 
         mode_status = self.coordinator.data.mode_status
         if mode_status:
-            if mode_status.mode_name in MODE_OPTION_TO_SERVICE_MODE:
+            if mode_status.mode_name in self._attr_options:
                 return mode_status.mode_name
             if mode_status.mode_key:
                 return MODE_KEY_TO_OPTION.get(mode_status.mode_key)
@@ -91,8 +96,16 @@ class FranklinWHModeSelect(CoordinatorEntity[FranklinWHCoordinator], SelectEntit
                 return "Emergency Backup"
         return None
 
+    @property
+    def extra_state_attributes(self) -> dict[str, bool | None]:
+        """Flag when the gateway is not running the selected mode."""
+        data = self.coordinator.data
+        return {"storm_hedge_active": data.storm_hedge_active if data else None}
+
     async def async_select_option(self, option: str) -> None:
         """Change operation mode."""
+        if option == MODE_KEY_TO_OPTION[MODE_SMART_ENERGY_DISPATCH]:
+            raise HomeAssistantError(f"{option} can only be turned on in the FranklinWH app")
         if option not in MODE_OPTION_TO_SERVICE_MODE:
             raise ValueError(f"Invalid mode option: {option}")
 

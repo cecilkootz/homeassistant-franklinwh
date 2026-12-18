@@ -19,6 +19,7 @@ This is a modern custom integration for [Home Assistant](https://www.home-assist
 - ⚡ Generator production and energy insights
 - 🏠 Home load power monitoring and total energy consumption
 - 🔀 Smart circuit switch monitoring (Switches 1-3)
+- ⛈️ Storm Hedge status, including when it has overridden the selected mode
 - 🚗 V2L (Vehicle-to-Load) data support
 
 ### Control
@@ -26,6 +27,7 @@ This is a modern custom integration for [Home Assistant](https://www.home-assist
 - ⚙️ Operation mode selection (self_use, backup, time_of_use)
 - 🔋 Battery reserve setting
 - 🌐 Grid connection control
+- ⛈️ Storm Hedge on/off
 
 ### Modern Features
 - 🎨 **Config Flow**: Easy setup through the Home Assistant UI
@@ -130,6 +132,16 @@ After setup, all entities will be organized under a single **FranklinWH** device
 | **V2L Import** | Total energy drawn from V2L | kWh |
 | **V2L Export** | Total energy delivered to V2L | kWh |
 | **Home Energy Total** | Total energy consumed by home | kWh |
+| **Operation Mode** | Mode selected in the app or Home Assistant | |
+| **Running Mode** | Mode the gateway is actually running; shows **Storm Hedge** while a storm overrides the selected mode | |
+
+### Binary Sensors
+
+| Entity | Description |
+|--------|-------------|
+| **Storm Hedge Active** | On while Storm Hedge holds the battery in backup. Attributes list tracked storms (severity, start, end) |
+
+Mode and reserve changes are refused while Storm Hedge is active: the gateway ignores them until the storm passes. Turn off Storm Hedge to change modes sooner.
 
 ### Switches
 
@@ -139,6 +151,7 @@ After setup, all entities will be organized under a single **FranklinWH** device
 | **Switch 2** | Control smart circuit 2 |
 | **Switch 3** | Control smart circuit 3 |
 | **Grid Connection** | Monitor and control grid connection status |
+| **Storm Hedge** | Enable or disable Storm Hedge |
 
 ---
 

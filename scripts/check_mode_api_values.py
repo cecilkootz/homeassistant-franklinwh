@@ -33,6 +33,12 @@ def _stub_httpx() -> None:
     httpx.AsyncClient = object
     httpx.Request = object
     httpx.Response = object
+    httpx.Timeout = lambda *args, **kwargs: None
+
+    class TransportError(Exception):
+        pass
+
+    httpx.TransportError = TransportError
     sys.modules["httpx"] = httpx
 
 
@@ -61,9 +67,13 @@ def _stub_homeassistant() -> None:
     class ConfigEntryAuthFailed(Exception):
         pass
 
+    class HomeAssistantError(Exception):
+        pass
+
     config_entries.ConfigEntry = object
     core.HomeAssistant = object
     exceptions.ConfigEntryAuthFailed = ConfigEntryAuthFailed
+    exceptions.HomeAssistantError = HomeAssistantError
     httpx_client.get_async_client = lambda _: None
     update_coordinator.DataUpdateCoordinator = DataUpdateCoordinator
     update_coordinator.UpdateFailed = UpdateFailed
@@ -117,10 +127,21 @@ async def main() -> None:
             self.tou_data: dict[str, Any] = {}
             self.switch_status: dict[str, Any] | Exception = RuntimeError("unused")
             self.composite: dict[str, Any] | Exception = RuntimeError("unused")
-            self.posts: list[tuple[str, dict[str, Any]]] = []
+            self.posts: list[tuple[str, Any, dict[str, Any] | None]] = []
+            self.response: dict[str, Any] = {"code": 200}
+            self.storm_settings: dict[str, Any] = {}
 
         async def get_gateway_tou_list(self) -> dict[str, Any]:
             return self.tou_data
+
+        async def get_storm_settings(self) -> dict[str, Any]:
+            return self.storm_settings
+
+        async def _post(
+            self, url: str, payload: Any, params: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            self.posts.append((url, payload, params))
+            return self.response
 
         async def _switch_status(self) -> dict[str, Any]:
             if isinstance(self.switch_status, Exception):
@@ -131,9 +152,6 @@ async def main() -> None:
             if isinstance(self.composite, Exception):
                 raise self.composite
             return self.composite
-
-        async def _post_form(self, url: str, payload: dict[str, Any]) -> None:
-            self.posts.append((url, payload))
 
     class GatewayListClient(client.Client):
         def __init__(self) -> None:
@@ -197,12 +215,97 @@ async def main() -> None:
     assert status.self_consumption_reserve is None
     assert status.emergency_backup_reserve is None
 
-    fake.tou_data = {"list": [{"id": "4567", "workMode": "1", "oldIndex": 8}]}
+    fake.tou_data = {
+        "currendId": "2202",
+        "stromEn": 0,
+        "touSendStatus": 0,
+        "stopMode": 0,
+        "list": [
+            {"id": "4567", "workMode": "1", "oldIndex": 8, "electricityType": 3, "soc": 15},
+            {"id": "2202", "workMode": "2", "soc": 20},
+            {"id": "3303", "workMode": "3", "soc": 100},
+            {"id": "7707", "workMode": 7, "name": "Energy Optimizer"},
+        ],
+    }
+    status = await fake.get_mode_status()
+    assert status.profiles == {
+        4567: client.MODE_TIME_OF_USE,
+        2202: client.MODE_SELF_CONSUMPTION,
+        3303: client.MODE_EMERGENCY_BACKUP,
+        7707: client.MODE_SMART_ENERGY_DISPATCH,
+    }
+    assert status.storm_hedge_enabled is False
+    assert status.tou_send_status == 0
+
     await fake.set_mode(client.Mode.time_of_use(soc=44))
-    payload = fake.posts[-1][1]
-    assert payload["currendId"] == "4567"
-    assert payload["oldIndex"] == "8"
-    assert payload["soc"] == "44"
+    url, body, params = fake.posts[-1]
+    assert url.endswith("tou/updateTouModeV2")
+    assert body is None
+    assert params == {
+        "currendId": 4567,
+        "workMode": 1,
+        "oldIndex": 8,
+        "electricityType": 3,
+        "soc": 44,
+        "stromEn": 0,  # the user's setting, not forced on
+    }
+
+    await fake.set_mode(client.Mode.self_consumption(soc=25))
+    params = fake.posts[-1][2]
+    assert params["oldIndex"] == 2  # per-mode default when the profile omits it
+    assert params["electricityType"] == 1
+
+    await fake.set_mode(client.Mode.emergency_backup(soc=100))
+    params = fake.posts[-1][2]
+    assert params["backupForeverFlag"] == 1
+    assert "soc" not in params and "stromEn" not in params
+
+    fake.tou_data = {
+        "list": [
+            {"id": "1", "workMode": "1", "name": "Default"},
+            {"id": "2", "workMode": "1", "name": "Tariff"},
+        ]
+    }
+    fake.storm_settings = {"enableStorm": 1}
+    await fake.set_mode(client.Mode.time_of_use(soc=10))
+    params = fake.posts[-1][2]
+    assert params["currendId"] == 2
+    assert params["stromEn"] == 1
+
+    fake.storm_settings = {}
+    posts = len(fake.posts)
+    try:
+        await fake.set_mode(client.Mode.time_of_use(soc=10))
+    except client.CommandRejectedException:
+        pass
+    else:
+        raise AssertionError("unknown Storm Hedge setting must not be guessed")
+    assert len(fake.posts) == posts
+
+    fake.tou_data = {"stromEn": 1, "list": []}
+    try:
+        await fake.set_mode(client.Mode.time_of_use(soc=10))
+    except client.CommandRejectedException:
+        pass
+    else:
+        raise AssertionError("missing profile must not fall back to static ids")
+
+    fake.tou_data = {"stromEn": 1, "list": [{"id": "9", "workMode": "2"}]}
+    fake.response = {"code": 500, "message": "nope"}
+    try:
+        await fake.set_mode(client.Mode.self_consumption(soc=10))
+    except client.CommandRejectedException:
+        pass
+    else:
+        raise AssertionError("rejected mode change must raise")
+    fake.response = {"code": 176}
+    await fake.set_mode(client.Mode.self_consumption(soc=10))
+    fake.response = {"code": 200}
+
+    await fake.set_storm_hedge(False)
+    url, body, params = fake.posts[-1]
+    assert url.endswith("weather/switchStorm")
+    assert body == '{"equipNo": "gateway-1", "stormEn": 0}'
 
     coordinator = load_coordinator_module(client)
     coord = object.__new__(coordinator.FranklinWHCoordinator)
@@ -239,6 +342,24 @@ async def main() -> None:
         async def set_mode(self, mode: Any) -> None:
             self.set_modes.append(mode)
 
+    assert coord.data.storm_hedge_active is None
+    assert coord.data.running_mode_key is None
+    coord.data = coord.data.replace(running_mode_id=2202)
+    assert coord.data.storm_hedge_active is False
+    assert coord.data.running_mode_key is None  # profiles unknown
+    coord.data = coord.data.replace(
+        mode_status=client.ModeStatus(
+            mode_key=client.MODE_SELF_CONSUMPTION,
+            mode_name="Self-Consumption",
+            current_mode_id=2202,
+            time_of_use_reserve=12,
+            self_consumption_reserve=28,
+            emergency_backup_reserve=97,
+            profiles={1101: client.MODE_TIME_OF_USE, 2202: client.MODE_SELF_CONSUMPTION},
+        )
+    )
+    assert coord.data.running_mode_key == client.MODE_SELF_CONSUMPTION
+
     reserve_client = ReserveClient()
     coord.client = reserve_client
 
@@ -253,6 +374,117 @@ async def main() -> None:
     else:
         raise AssertionError("mode change should fail without API reserve values")
     assert reserve_client.set_modes == []
+
+    coordinator.MODE_CONFIRM_DELAY = 0
+    profiles = {1101: client.MODE_TIME_OF_USE, 2202: client.MODE_SELF_CONSUMPTION}
+
+    class SwitchClient:
+        def __init__(self, running: list[Any], error: Exception | None = None) -> None:
+            self.running = running
+            self.error = error
+            self.set_modes: list[Any] = []
+
+        async def get_mode_status(self) -> Any:
+            return client.ModeStatus(
+                mode_key=client.MODE_SELF_CONSUMPTION,
+                mode_name="Self-Consumption",
+                current_mode_id=2202,
+                time_of_use_reserve=15,
+                self_consumption_reserve=20,
+                emergency_backup_reserve=100,
+                profiles=profiles,
+            )
+
+        async def get_running_mode_id(self) -> int | None:
+            return self.running.pop(0) if len(self.running) > 1 else self.running[0]
+
+        async def set_mode(self, mode: Any) -> None:
+            self.set_modes.append(mode)
+            if self.error:
+                raise self.error
+
+    refreshes: list[bool] = []
+
+    async def count_refresh() -> None:
+        refreshes.append(True)
+
+    coord.async_request_refresh = count_refresh
+
+    coord.client = SwitchClient([2202, 2202, 1101])
+    await coord.async_set_operation_mode("time_of_use")
+    assert coord.client.set_modes[0].soc == 15
+
+    coord.client = SwitchClient([2202])
+    try:
+        await coord.async_set_operation_mode("time_of_use")
+    except coordinator.HomeAssistantError:
+        pass
+    else:
+        raise AssertionError("an unapplied mode change must be reported")
+
+    coord.client = SwitchClient([None])
+    await coord.async_set_operation_mode("time_of_use")  # unconfirmable, not failed
+
+    timeout = client.DeviceTimeoutException("slow")
+    coord.client = SwitchClient([1101], error=timeout)
+    await coord.async_set_operation_mode("time_of_use")
+    coord.client = SwitchClient([2202], error=timeout)
+    try:
+        await coord.async_set_operation_mode("time_of_use")
+    except client.DeviceTimeoutException:
+        pass
+    else:
+        raise AssertionError("an unconfirmed timeout must still fail")
+
+    coord.data = coord.data.replace(running_mode_id=client.STORM_HEDGE_MODE_ID)
+    assert coord.data.storm_hedge_active is True
+    assert coord.data.running_mode_key == client.MODE_STORM_HEDGE
+    coord.client = SwitchClient([client.STORM_HEDGE_MODE_ID])
+    for call in (
+        coord.async_set_operation_mode("time_of_use"),
+        coord.async_set_mode_reserve("time_of_use", 30),
+        coord.async_set_battery_reserve(30),
+    ):
+        try:
+            await call
+        except coordinator.HomeAssistantError:
+            pass
+        else:
+            raise AssertionError("mode writes must be refused during Storm Hedge")
+    assert coord.client.set_modes == []
+
+    class StormClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_progressing_storms(self) -> list[Any]:
+            self.calls += 1
+            return [client.StormEvent(1, "Severe", "2026-02-18 10:00:00", 600)]
+
+    storm_client = StormClient()
+    coord.client = storm_client
+    coord._storms_fetched_at = None
+    enabled = client.ModeStatus(None, None, None, None, None, None, storm_hedge_enabled=True)
+    disabled = client.ModeStatus(None, None, None, None, None, None, storm_hedge_enabled=False)
+    assert await coord._fetch_storms(2202, disabled) == []
+    assert storm_client.calls == 0
+    storms = await coord._fetch_storms(2202, enabled)
+    assert storm_client.calls == 1 and storms[0].severity == "Severe"
+    coord.data = coord.data.replace(storms=storms)
+    await coord._fetch_storms(2202, enabled)
+    assert storm_client.calls == 1  # throttled while idle
+    await coord._fetch_storms(client.STORM_HEDGE_MODE_ID, enabled)
+    assert storm_client.calls == 2  # every poll while active
+
+    class StatusClient(client.Client):
+        def __init__(self, data: dict[str, Any]) -> None:
+            self.data = data
+
+        async def _status(self) -> dict[str, Any]:
+            return self.data
+
+    assert await StatusClient({"mode": "6"}).get_running_mode_id() == 6
+    assert await StatusClient({}).get_running_mode_id() is None
 
 
 if __name__ == "__main__":

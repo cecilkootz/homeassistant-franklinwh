@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import timedelta
 import logging
 import time
@@ -12,7 +13,7 @@ import httpx
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.httpx_client import get_async_client
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
@@ -28,12 +29,15 @@ from .franklinwh.client import (
     InvalidCredentialsException,
     ModeStatus,
     Stats,
+    StormEvent,
     SystemOverview,
     TokenExpiredException,
     MODE_EMERGENCY_BACKUP,
     MODE_LABELS,
     MODE_SELF_CONSUMPTION,
+    MODE_STORM_HEDGE,
     MODE_TIME_OF_USE,
+    STORM_HEDGE_MODE_ID,
 )
 
 # Errors that represent a temporarily slow/unreachable gateway or cloud rather
@@ -59,6 +63,14 @@ AUTH_FAILURE_GRACE = 15 * 60
 # setup builds a new coordinator on every retry, which would otherwise reset the
 # grace period and make it unreachable.
 AUTH_STATE_KEY = f"{DOMAIN}_auth_state"
+
+# Storms are listed before Storm Hedge takes over, so poll for them while it is
+# enabled, but only every few minutes until one is active.
+STORM_LIST_INTERVAL = 10 * 60
+
+# The cloud acknowledges a mode change before the gateway applies it.
+MODE_CONFIRM_ATTEMPTS = 5
+MODE_CONFIRM_DELAY = 3.0
 
 MODE_STRING_TO_KEY = {
     "self_use": MODE_SELF_CONSUMPTION,
@@ -92,6 +104,8 @@ class FranklinWHData:
         system_overview: SystemOverview | None = None,
         benefit_info: BenefitInfo | None = None,
         charge_power_details: ChargePowerDetails | None = None,
+        running_mode_id: int | None = None,
+        storms: list[StormEvent] | None = None,
     ) -> None:
         """Initialize the data class."""
         self.stats = stats
@@ -101,6 +115,28 @@ class FranklinWHData:
         self.system_overview = system_overview
         self.benefit_info = benefit_info
         self.charge_power_details = charge_power_details
+        self.running_mode_id = running_mode_id
+        self.storms = storms or []
+
+    @property
+    def storm_hedge_active(self) -> bool | None:
+        """Return whether Storm Hedge has overridden the configured mode."""
+        if self.running_mode_id is None:
+            return None
+        return self.running_mode_id == STORM_HEDGE_MODE_ID
+
+    @property
+    def running_mode_key(self) -> str | None:
+        """Return the mode the gateway is actually running."""
+        if self.storm_hedge_active:
+            return MODE_STORM_HEDGE
+        if self.running_mode_id is None or self.mode_status is None:
+            return None
+        return self.mode_status.profiles.get(self.running_mode_id)
+
+    def replace(self, **changes) -> FranklinWHData:
+        """Return a copy with some fields changed."""
+        return FranklinWHData(**{**vars(self), **changes})
 
 
 class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
@@ -147,6 +183,8 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
         # the scan interval.
         self._stats_retries = 2
         self._stats_retry_delay = 3.0
+
+        self._storms_fetched_at: float | None = None
 
     async def _async_update_data(self) -> FranklinWHData:
         """Fetch data from FranklinWH API."""
@@ -273,6 +311,14 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
                         apower.apower_sn
                     )
 
+            # The gateway intermittently omits its running mode; holding the last
+            # value keeps the Storm Hedge indicator from flickering.
+            running_mode_id = stats.current.running_mode_id
+            if running_mode_id is None and self.data:
+                running_mode_id = self.data.running_mode_id
+
+            storms = await self._fetch_storms(running_mode_id, mode_status)
+
             # Reset failure counters on success
             self._consecutive_failures = 0
             self._auth_state().clear()
@@ -285,6 +331,8 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
                 system_overview=system_overview,
                 benefit_info=benefit_info,
                 charge_power_details=charge_power_details,
+                running_mode_id=running_mode_id,
+                storms=storms,
             )
 
         except InvalidCredentialsException as err:
@@ -303,6 +351,33 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
 
         except Exception as err:
             return self._handle_update_failure(err)
+
+    async def _fetch_storms(
+        self, running_mode_id: int | None, mode_status: ModeStatus | None
+    ) -> list[StormEvent]:
+        """Return storms Storm Hedge is tracking, polling sparingly while idle."""
+        previous = self.data.storms if self.data else []
+        active = running_mode_id == STORM_HEDGE_MODE_ID
+        enabled = mode_status is not None and mode_status.storm_hedge_enabled
+        if not active and not enabled:
+            self._storms_fetched_at = None
+            return []
+
+        now = time.monotonic()
+        if (
+            not active
+            and self._storms_fetched_at is not None
+            and now - self._storms_fetched_at < STORM_LIST_INTERVAL
+        ):
+            return previous
+
+        try:
+            storms = await self.client.get_progressing_storms()
+        except Exception as err:  # noqa: BLE001 - storms are supplementary
+            _LOGGER.debug("Failed to fetch storm list: %s", err)
+            return previous
+        self._storms_fetched_at = now
+        return storms
 
     async def _get_stats_with_retry(self) -> Stats | None:
         """Fetch stats, retrying transient gateway timeouts inline.
@@ -417,96 +492,113 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
             _LOGGER.error("Failed to set switch state: %s", err)
             raise
 
-    async def async_set_operation_mode(self, mode: str) -> None:
-        """Set the operation mode of the system."""
-        try:
-            # Map string mode to Mode factory methods
-            # Preserve currently configured reserve for each mode when switching.
-            mode_map = {
-                "self_use": Mode.self_consumption,
-                "backup": Mode.emergency_backup,
-                "time_of_use": Mode.time_of_use,
-                # Note: clean_backup mode from Home Assistant services.yaml
-                # Maps to emergency_backup as the library doesn't have a separate clean_backup mode
-                "clean_backup": Mode.emergency_backup,
-            }
+    def _ensure_not_storm_overridden(self) -> None:
+        """Refuse mode writes while Storm Hedge is in charge.
 
-            if mode not in mode_map:
-                raise ValueError(f"Invalid mode: {mode}")
+        The cloud accepts them, but the gateway keeps running Storm Hedge until
+        the storm passes, so the change would look applied when it is not.
+        """
+        if self.data and self.data.storm_hedge_active:
+            raise HomeAssistantError(
+                "Storm Hedge is holding the battery in backup for a storm. The "
+                "gateway returns to its scheduled mode when the storm ends; turn "
+                "off Storm Hedge to change modes now."
+            )
 
+    async def _confirm_running_mode(self, mode_key: str) -> bool | None:
+        """Wait for the gateway to report running the requested mode.
+
+        Returns None when the gateway never reports a running mode, so the
+        change cannot be confirmed either way.
+        """
+        reported = False
+        for attempt in range(MODE_CONFIRM_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(MODE_CONFIRM_DELAY)
             try:
-                mode_status = await self.client.get_mode_status()
-            except Exception as err:
-                raise RuntimeError(
-                    "Unable to fetch API reserve values before switching modes"
-                ) from err
-
-            reserve = None
-            if mode == "self_use":
-                reserve = mode_status.self_consumption_reserve
-            elif mode == "time_of_use":
-                reserve = mode_status.time_of_use_reserve
-            elif mode in ("backup", "clean_backup"):
-                reserve = mode_status.emergency_backup_reserve
-
-            if reserve is None:
-                raise RuntimeError(
-                    f"Unable to determine API reserve value for mode {mode}"
+                mode_status, running_id = await asyncio.gather(
+                    self.client.get_mode_status(), self.client.get_running_mode_id()
                 )
+            except TRANSIENT_ERRORS as err:
+                _LOGGER.debug("Could not read running mode: %s", err)
+                continue
+            if running_id is None:
+                continue
+            reported = True
+            if mode_status.profiles.get(running_id) == mode_key:
+                return True
+        return False if reported else None
 
-            mode_obj = mode_map[mode](soc=reserve)
+    async def async_set_operation_mode(self, mode: str) -> None:
+        """Set the operation mode and wait for the gateway to apply it."""
+        mode_map = {
+            "self_use": Mode.self_consumption,
+            "backup": Mode.emergency_backup,
+            "time_of_use": Mode.time_of_use,
+            # The library has no separate clean_backup mode.
+            "clean_backup": Mode.emergency_backup,
+        }
+        if mode not in mode_map:
+            raise ValueError(f"Invalid mode: {mode}")
+        self._ensure_not_storm_overridden()
 
-            # Set the mode via API (async method in franklinwh 1.0.0+)
-            await self.client.set_mode(mode_obj)
-
-            # Optimistically update local data so UI reflects change immediately
-            if self.data and self.data.mode_status:
-                new_mode_key = MODE_STRING_TO_KEY.get(mode)
-                if new_mode_key:
-                    existing = self.data.mode_status
-                    updated_status = ModeStatus(
-                        mode_key=new_mode_key,
-                        mode_name=MODE_LABELS.get(new_mode_key),
-                        current_mode_id=existing.current_mode_id,
-                        time_of_use_reserve=existing.time_of_use_reserve,
-                        self_consumption_reserve=existing.self_consumption_reserve,
-                        emergency_backup_reserve=existing.emergency_backup_reserve,
-                    )
-                    self.async_set_updated_data(
-                        FranklinWHData(
-                            stats=self.data.stats,
-                            switch_state=self.data.switch_state,
-                            apowers_info=self.data.apowers_info,
-                            mode_status=updated_status,
-                            system_overview=self.data.system_overview,
-                            benefit_info=self.data.benefit_info,
-                            charge_power_details=self.data.charge_power_details,
-                        )
-                    )
-
-            # Request immediate refresh
-            await self.async_request_refresh()
-            _LOGGER.info("Successfully set operation mode to %s", mode)
+        try:
+            mode_status = await self.client.get_mode_status()
         except Exception as err:
-            _LOGGER.error("Failed to set operation mode to %s: %s", mode, err)
-            raise
+            raise RuntimeError(
+                "Unable to fetch API reserve values before switching modes"
+            ) from err
+
+        mode_key = MODE_STRING_TO_KEY[mode]
+        reserve = {
+            MODE_SELF_CONSUMPTION: mode_status.self_consumption_reserve,
+            MODE_TIME_OF_USE: mode_status.time_of_use_reserve,
+            MODE_EMERGENCY_BACKUP: mode_status.emergency_backup_reserve,
+        }[mode_key]
+        if reserve is None:
+            raise RuntimeError(f"Unable to determine API reserve value for mode {mode}")
+
+        try:
+            await self.client.set_mode(mode_map[mode](soc=reserve))
+        except TRANSIENT_ERRORS as err:
+            # The cloud can time out after the gateway has already switched.
+            _LOGGER.warning(
+                "Error setting mode to %s, checking whether it applied: %s", mode, err
+            )
+            if not await self._confirm_running_mode(mode_key):
+                raise
+        else:
+            confirmed = await self._confirm_running_mode(mode_key)
+            if confirmed is False:
+                await self.async_request_refresh()
+                raise HomeAssistantError(
+                    f"The cloud accepted the change to {MODE_LABELS[mode_key]}, but the "
+                    f"gateway had not applied it after "
+                    f"{MODE_CONFIRM_ATTEMPTS * MODE_CONFIRM_DELAY:.0f} seconds. It may "
+                    "still apply; check the FranklinWH app for a pending change."
+                )
+            if confirmed is None:
+                _LOGGER.debug("Gateway does not report its running mode; not confirmed")
+
+        await self.async_request_refresh()
+        _LOGGER.info("Set operation mode to %s", mode)
+
+    async def async_set_storm_hedge(self, enabled: bool) -> None:
+        """Turn Storm Hedge on or off."""
+        await self.client.set_storm_hedge(enabled)
+        # getGatewayTouListV2 can take a minute to reflect the change.
+        if self.data and self.data.mode_status:
+            self._set_updated_mode_status(
+                dataclasses.replace(self.data.mode_status, storm_hedge_enabled=enabled)
+            )
+        await self.async_request_refresh()
 
     def _set_updated_mode_status(self, mode_status: ModeStatus) -> None:
         """Update coordinator data with a new mode status."""
         if not self.data:
             return
 
-        self.async_set_updated_data(
-            FranklinWHData(
-                stats=self.data.stats,
-                switch_state=self.data.switch_state,
-                apowers_info=self.data.apowers_info,
-                mode_status=mode_status,
-                system_overview=self.data.system_overview,
-                benefit_info=self.data.benefit_info,
-                charge_power_details=self.data.charge_power_details,
-            )
-        )
+        self.async_set_updated_data(self.data.replace(mode_status=mode_status))
 
     def _set_updated_mode_reserve(self, mode: str, reserve_percent: int) -> None:
         """Update the cached reserve value for a mode."""
@@ -517,34 +609,21 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
         if mode_key is None:
             return
 
-        existing = self.data.mode_status
-        time_of_use_reserve = (
-            existing.time_of_use_reserve if existing is not None else None
+        existing = self.data.mode_status or ModeStatus(
+            mode_key=None,
+            mode_name=None,
+            current_mode_id=None,
+            time_of_use_reserve=None,
+            self_consumption_reserve=None,
+            emergency_backup_reserve=None,
         )
-        self_consumption_reserve = (
-            existing.self_consumption_reserve if existing is not None else None
-        )
-        emergency_backup_reserve = (
-            existing.emergency_backup_reserve if existing is not None else None
-        )
-
         if mode_key == MODE_TIME_OF_USE:
-            time_of_use_reserve = reserve_percent
+            existing = dataclasses.replace(existing, time_of_use_reserve=reserve_percent)
         elif mode_key == MODE_SELF_CONSUMPTION:
-            self_consumption_reserve = reserve_percent
-
-        self._set_updated_mode_status(
-            ModeStatus(
-                mode_key=existing.mode_key if existing is not None else None,
-                mode_name=existing.mode_name if existing is not None else None,
-                current_mode_id=(
-                    existing.current_mode_id if existing is not None else None
-                ),
-                time_of_use_reserve=time_of_use_reserve,
-                self_consumption_reserve=self_consumption_reserve,
-                emergency_backup_reserve=emergency_backup_reserve,
+            existing = dataclasses.replace(
+                existing, self_consumption_reserve=reserve_percent
             )
-        )
+        self._set_updated_mode_status(existing)
 
     async def async_set_mode_reserve(self, mode: str, reserve_percent: int) -> None:
         """Set reserve percentage for a specific mode."""
@@ -556,6 +635,7 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
 
         if mode not in RESERVE_ADJUSTABLE_MODES:
             raise ValueError(f"Invalid mode: {mode}")
+        self._ensure_not_storm_overridden()
 
         mode_obj = RESERVE_ADJUSTABLE_MODES[mode](soc=reserve_percent)
         await self.client.set_mode(mode_obj)
@@ -573,6 +653,7 @@ class FranklinWHCoordinator(DataUpdateCoordinator[FranklinWHData]):
         This attempts to preserve the current operation mode while updating
         the battery reserve (SOC) percentage.
         """
+        self._ensure_not_storm_overridden()
         try:
             try:
                 current_mode = await self.client.get_mode()
