@@ -22,7 +22,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -69,6 +69,14 @@ SOURCE_LABELS = {
     SOURCE_DIRECT_CONNECT: "Direct Connect",
     SOURCE_MODBUS: "Modbus",
 }
+
+# Duplicates of other sensors; their old registry entries are deleted at setup
+REMOVED_SENSOR_KEYS = (
+    "apower_cluster_power",
+    "battery_charge_from_grid",
+    "used_today",
+    "produced_today",
+)
 
 RUNNING_MODE_LABELS = {**MODE_LABELS, MODE_STORM_HEDGE: "Storm Hedge"}
 
@@ -153,6 +161,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
         key="running_mode",
         name="Running Mode",
         device_class=SensorDeviceClass.ENUM,
+        entity_category=EntityCategory.DIAGNOSTIC,
         options=list(RUNNING_MODE_LABELS.values()),
         value_fn=_running_mode_label,
     ),
@@ -242,16 +251,8 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
         value_fn=lambda data: data.stats.current.battery_use if data.stats else None,
     ),
     FranklinWHSensorEntityDescription(
-        key="apower_cluster_power",
-        name="aPower Cluster Power",
-        native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: data.stats.current.battery_use if data.stats else None,
-    ),
-    FranklinWHSensorEntityDescription(
         key="battery_charge",
-        name="Battery Charge",
+        name="Battery Charged Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -260,25 +261,12 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="battery_discharge",
-        name="Battery Discharge",
+        name="Battery Discharged Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
         last_reset_fn=_local_day_start,
         value_fn=lambda data: data.stats.totals.battery_discharge if data.stats else None,
-    ),
-    FranklinWHSensorEntityDescription(
-        key="battery_charge_from_grid",
-        name="Battery Charge from Grid",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL,
-        last_reset_fn=_local_day_start,
-        value_fn=lambda data: (
-            # Use direct telemetry for grid-to-battery energy.
-            data.stats.totals.grid_to_battery
-            if data.stats else None
-        ),
     ),
     FranklinWHSensorEntityDescription(
         key="home_load",
@@ -318,7 +306,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="grid_import",
-        name="Grid Import",
+        name="Grid Imported Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -327,7 +315,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="grid_export",
-        name="Grid Export",
+        name="Grid Exported Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -344,7 +332,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="solar_energy",
-        name="Solar Energy",
+        name="Solar Produced Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -361,7 +349,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="generator_energy",
-        name="Generator Energy",
+        name="Generator Produced Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -430,30 +418,12 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="home_energy_total",
-        name="Home Energy Total",
+        name="Home Used Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
         last_reset_fn=_local_day_start,
         value_fn=lambda data: data.stats.totals.home_use if data.stats else None,
-    ),
-    FranklinWHSensorEntityDescription(
-        key="used_today",
-        name="Used Today",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL,
-        last_reset_fn=_local_day_start,
-        value_fn=lambda data: data.stats.totals.home_use if data.stats else None,
-    ),
-    FranklinWHSensorEntityDescription(
-        key="produced_today",
-        name="Produced Today",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL,
-        last_reset_fn=_local_day_start,
-        value_fn=lambda data: data.stats.totals.solar if data.stats else None,
     ),
     FranklinWHSensorEntityDescription(
         key="estimated_backup_time",
@@ -467,7 +437,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="solar_to_home",
-        name="Solar to Home",
+        name="Solar to Home Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -476,7 +446,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="grid_to_home",
-        name="Grid to Home",
+        name="Grid to Home Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -485,7 +455,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="battery_to_home",
-        name="Battery to Home",
+        name="Battery to Home Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -494,7 +464,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="generator_to_home",
-        name="Generator to Home",
+        name="Generator to Home Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -503,7 +473,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="grid_to_battery",
-        name="Grid to Battery",
+        name="Grid to Battery Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -512,7 +482,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="solar_to_battery",
-        name="Solar to Battery",
+        name="Solar to Battery Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -521,7 +491,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="solar_to_grid",
-        name="Solar to Grid",
+        name="Solar to Grid Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -530,7 +500,7 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
     ),
     FranklinWHSensorEntityDescription(
         key="battery_to_grid",
-        name="Battery to Grid",
+        name="Battery to Grid Today",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -555,6 +525,13 @@ async def async_setup_entry(
 ) -> None:
     """Set up FranklinWH sensor based on a config entry."""
     coordinator: FranklinWHCoordinator = hass.data[DOMAIN][entry.entry_id]
+
+    registry = er.async_get(hass)
+    for key in REMOVED_SENSOR_KEYS:
+        if entity_id := registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.data[CONF_GATEWAY_ID]}_{key}"
+        ):
+            registry.async_remove(entity_id)
 
     async_add_entities([
         FranklinWHSensorEntity(coordinator, description, entry)

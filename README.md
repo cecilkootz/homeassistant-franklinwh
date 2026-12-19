@@ -112,18 +112,17 @@ After setup, all entities will be organized under a single **FranklinWH** device
 | Entity | Description | Unit |
 |--------|-------------|------|
 | **State of Charge** | Battery state of charge | % |
-| **Battery Use** | Battery charging/discharging rate (negative = charging) | kW |
-| **Battery Charge** | Total energy charged to battery | kWh |
-| **Battery Discharge** | Total energy discharged from battery | kWh |
-| **Battery Charge from Grid** | Energy charged to battery from grid (direct telemetry) | kWh |
+| **Battery Power** | Battery charging/discharging rate (negative = charging) | kW |
+| **Battery Charged Today** | Energy charged to the battery today | kWh |
+| **Battery Discharged Today** | Energy discharged from the battery today | kWh |
 | **Home Load** | Instantaneous home power consumption | kW |
 | **Grid Use** | Net grid power (positive = importing, negative = exporting) | kW |
-| **Grid Import** | Total energy imported from grid | kWh |
-| **Grid Export** | Total energy exported to grid | kWh |
+| **Grid Imported Today** | Energy imported from the grid today | kWh |
+| **Grid Exported Today** | Energy exported to the grid today | kWh |
 | **Solar Production** | Instantaneous solar power generation | kW |
-| **Solar Energy** | Total solar energy produced | kWh |
+| **Solar Produced Today** | Solar energy produced today | kWh |
 | **Generator Use** | Generator power output (live) | kW |
-| **Generator Energy** | Total generator energy produced | kWh |
+| **Generator Produced Today** | Generator energy produced today | kWh |
 | **Switch 1 Load** | Power draw on Switch 1 | W |
 | **Switch 1 Lifetime Use** | Total energy used by Switch 1 | kWh |
 | **Switch 2 Load** | Power draw on Switch 2 | W |
@@ -131,9 +130,10 @@ After setup, all entities will be organized under a single **FranklinWH** device
 | **V2L Use** | Power via Vehicle-to-Load | W |
 | **V2L Import** | Total energy drawn from V2L | kWh |
 | **V2L Export** | Total energy delivered to V2L | kWh |
-| **Home Energy Total** | Total energy consumed by home | kWh |
+| **Home Used Today** | Energy the home used today | kWh |
+| **X to Y Today** | Today's energy split by source and destination, such as **Battery to Home Today** or **Solar to Grid Today** (cloud only) | kWh |
 | **Operation Mode** | Mode selected in the app or Home Assistant | |
-| **Running Mode** | Mode the gateway is actually running; shows **Storm Hedge** while a storm overrides the selected mode | |
+| **Running Mode** (diagnostic) | Mode the gateway is actually running; shows **Storm Hedge** while a storm overrides the selected mode | |
 
 ### Binary Sensors
 
@@ -213,10 +213,10 @@ All energy sensors are compatible with Home Assistant's **Energy Dashboard**:
 
 1. Go to **Settings → Dashboards → Energy**
 2. Configure your energy sources:
-   - **Solar Production**: Use "Solar Energy" sensor
-   - **Battery**: Use "Battery Charge" and "Battery Discharge" sensors
-   - **Battery from Grid**: Use "Battery Charge from Grid" sensor
-   - **Grid**: Use "Grid Import" and "Grid Export" sensors
+   - **Solar Production**: Use "Solar Produced Today"
+   - **Battery**: Use "Battery Charged Today" and "Battery Discharged Today"
+   - **Grid**: Use "Grid Imported Today" and "Grid Exported Today"
+   - **Home**: Use "Home Used Today"
 
 ---
 
