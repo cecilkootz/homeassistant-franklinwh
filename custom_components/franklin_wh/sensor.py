@@ -651,8 +651,9 @@ class FranklinWHApowerBaseSensor(CoordinatorEntity[FranklinWHCoordinator], Senso
         self._apower_sn = apower_sn
         gateway_id = entry.data[CONF_GATEWAY_ID]
         short_sn = apower_sn[-6:]
-        gateway_device = dr.async_get(coordinator.hass).async_get_device(
-            identifiers={(DOMAIN, gateway_id)}
+        gateway_device = dr.async_get(coordinator.hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, gateway_id)},
         )
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, apower_sn)},
