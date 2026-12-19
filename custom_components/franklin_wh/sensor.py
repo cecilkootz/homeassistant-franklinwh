@@ -73,6 +73,10 @@ SOURCE_LABELS = {
 RUNNING_MODE_LABELS = {**MODE_LABELS, MODE_STORM_HEDGE: "Storm Hedge"}
 
 
+def _round(value: float | None) -> float | None:
+    return round(value, 1) if value is not None else None
+
+
 def _running_mode_label(data: FranklinWHData) -> str | None:
     """Return the mode the gateway is actually running, as a label."""
     return RUNNING_MODE_LABELS.get(data.running_mode_key)
@@ -226,7 +230,8 @@ SENSOR_TYPES: tuple[FranklinWHSensorEntityDescription, ...] = (
         native_unit_of_measurement=PERCENTAGE,
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: data.stats.current.battery_soc if data.stats else None,
+        suggested_display_precision=0,
+        value_fn=lambda data: _round(data.stats.current.battery_soc) if data.stats else None,
     ),
     FranklinWHSensorEntityDescription(
         key="battery_use",
@@ -700,6 +705,7 @@ class FranklinWHApowerSocSensor(FranklinWHApowerBaseSensor):
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_device_class = SensorDeviceClass.BATTERY
     _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 0
     _attr_name = "State of Charge"
 
     def __init__(self, coordinator: FranklinWHCoordinator, apower_sn: str, entry: ConfigEntry) -> None:
@@ -711,7 +717,7 @@ class FranklinWHApowerSocSensor(FranklinWHApowerBaseSensor):
     def native_value(self) -> float | None:
         """Return the state of charge."""
         apower = self._get_apower()
-        return apower.soc if apower else None
+        return _round(apower.soc) if apower else None
 
 
 class FranklinWHApowerRemainingEnergySensor(FranklinWHApowerBaseSensor):
